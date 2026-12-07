@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+* text=auto eol=lf
+
+*.zsh text eol=lf linguist-language=Shell
+*.sh text eol=lf linguist-language=Shell
+completions/_* text eol=lf linguist-language=Shell
+bin/* text eol=lf linguist-language=Shell
+*.lean text eol=lf linguist-language=Lean
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+Makefile text eol=lf

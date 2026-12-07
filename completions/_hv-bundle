@@ -1,0 +1,20 @@
+#compdef hv-bundle
+# _hv-bundle — Zsh tab-completion specification for `hv-bundle`.
+# SPDX-License-Identifier: MIT
+
+_hv-bundle() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  _arguments -s -S \
+    '(- *)'{-h,--help}'[display usage information]' \
+    '(-o --output)'{-o+,--output=}'[write standalone bundled script to file]:output file:_files' \
+    '--check[verify output file matches freshly bundled script byte-for-byte]' \
+    "1:input validation script:_files -g '*.zsh(-.)'"
+}
+
+_hv-bundle "$@"

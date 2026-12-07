@@ -1,0 +1,394 @@
+#!/usr/bin/env zsh
+# SPDX-License-Identifier: MIT
+# hv-diff — Differential A/B hermetic binary validator running the exact same
+# bundled `zsh -f` validation script against two client binaries and classifying
+# the epistemic transition (VERIFIED FIX / REGRESSION / CONTINUITY / UNRESOLVED).
+emulate -LR zsh
+setopt errexit nounset pipefail no_aliases extendedglob no_bg_nice
+
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+SCRIPT_DIR="${0:A:h}"
+BUNDLE_BIN="$SCRIPT_DIR/hv-bundle"
+
+usage() {
+  cat <<'EOF'
+Usage: hv-diff -a|--bin-a <[label=]path> -b|--bin-b <[label=]path> [options] <validation_script.zsh> [-- <extra_args...>]
+
+Options:
+  -a, --bin-a <[label=]path>   Baseline / Target A client binary (optional label= prefix)
+  -b, --bin-b <[label=]path>   Candidate / Target B client binary (optional label= prefix)
+  -i, --issue <ref>            Issue reference (e.g. "#1579" or "org/repo#1579")
+  -s, --summary <text>         Optional concise summary paragraph
+  -o, --output <file>          Write differential GFM report to <file> instead of stdout
+      --record-cast-dir <dir>  Write `a-<label>.cast` and `b-<label>.cast` into <dir>
+  -h, --help                   Show this help text
+
+Exit codes:
+  0  Both runs passed experimental controls and Target B exited 0 (REMEDIATED).
+  1  Both runs passed experimental controls and Target B exited 1 (REPRODUCED).
+  2  Invalid usage, bundling error, or either run failed controls (rc_a >= 2 or rc_b >= 2).
+EOF
+}
+
+resolve_zsh_bin() {
+  local cand
+  for cand in "${ZSH_BIN:-}" "${ZSH:-}"; do
+    [[ -n "$cand" ]] || continue
+    if [[ "$cand" == */* ]]; then
+      [[ -f "$cand" && -x "$cand" ]] && { print -r -- "$cand"; return 0; }
+    elif whence -p "$cand" >/dev/null 2>&1; then
+      whence -p "$cand"
+      return 0
+    fi
+  done
+  whence -p zsh 2>/dev/null || print -r -- zsh
+}
+
+sha256_file() {
+  local target="$1" out=""
+  if whence -p shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 -- "$target")"
+  elif whence -p sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum -- "$target")"
+  else
+    print -u2 -r -- "ERROR: neither shasum nor sha256sum found on PATH"
+    exit 2
+  fi
+  print -r -- "${out%% *}"
+}
+
+BIN_A_SPEC=""
+BIN_B_SPEC=""
+ISSUE_REF=""
+SUMMARY_TEXT=""
+OUTPUT_FILE=""
+RECORD_CAST_DIR=""
+SCRIPT_PATH=""
+typeset -a EXTRA_ARGS=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -a|--bin-a)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      BIN_A_SPEC="$2"
+      shift 2
+      ;;
+    --bin-a=*)
+      BIN_A_SPEC="${1#*=}"
+      shift
+      ;;
+    -b|--bin-b)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      BIN_B_SPEC="$2"
+      shift 2
+      ;;
+    --bin-b=*)
+      BIN_B_SPEC="${1#*=}"
+      shift
+      ;;
+    -i|--issue)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      ISSUE_REF="$2"
+      shift 2
+      ;;
+    --issue=*)
+      ISSUE_REF="${1#*=}"
+      shift
+      ;;
+    -s|--summary)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      SUMMARY_TEXT="$2"
+      shift 2
+      ;;
+    --summary=*)
+      SUMMARY_TEXT="${1#*=}"
+      shift
+      ;;
+    -o|--output)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_FILE="${1#*=}"
+      shift
+      ;;
+    --record-cast-dir)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      RECORD_CAST_DIR="$2"
+      shift 2
+      ;;
+    --record-cast-dir=*)
+      RECORD_CAST_DIR="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=( "$@" )
+      break
+      ;;
+    -*)
+      print -u2 -r -- "ERROR: unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "$SCRIPT_PATH" ]]; then
+        SCRIPT_PATH="$1"
+        shift
+      else
+        EXTRA_ARGS+=( "$1" )
+        shift
+      fi
+      ;;
+  esac
+done
+
+[[ -n "$BIN_A_SPEC" && -n "$BIN_B_SPEC" && -n "$SCRIPT_PATH" ]] || { usage >&2; exit 2; }
+[[ -f "$SCRIPT_PATH" ]] || { print -u2 -r -- "ERROR: validation script not found: $SCRIPT_PATH"; exit 2; }
+[[ -f "$BUNDLE_BIN" ]] || { print -u2 -r -- "ERROR: hv-bundle not found: $BUNDLE_BIN"; exit 2; }
+
+parse_bin_spec() {
+  local spec="$1" default_label="$2"
+  local label="" raw_path=""
+  if [[ "$spec" == ?*=* && ! -e "$spec" ]]; then
+    label="${spec%%=*}"
+    raw_path="${spec#*=}"
+  else
+    label="$default_label"
+    raw_path="$spec"
+  fi
+  if [[ "$raw_path" == */* && "$raw_path" != /* && -e "$raw_path" ]]; then
+    raw_path="${raw_path:h:A}/${raw_path:t}"
+  fi
+  print -r -- "${label}"$'\t'"${raw_path}"
+}
+
+SPEC_A_PARSED="$(parse_bin_spec "$BIN_A_SPEC" "target-a")"
+BIN_A_LABEL="${SPEC_A_PARSED%%$'\t'*}"
+BIN_A_PATH="${SPEC_A_PARSED#*$'\t'}"
+
+SPEC_B_PARSED="$(parse_bin_spec "$BIN_B_SPEC" "target-b")"
+BIN_B_LABEL="${SPEC_B_PARSED%%$'\t'*}"
+BIN_B_PATH="${SPEC_B_PARSED#*$'\t'}"
+
+SCRIPT_REAL="${SCRIPT_PATH:A}"
+RAW_NAME="${SCRIPT_REAL:t}"
+if [[ "$RAW_NAME" == *.src.zsh ]]; then
+  SCRIPT_NAME="${RAW_NAME%.src.zsh}.zsh"
+else
+  SCRIPT_NAME="$RAW_NAME"
+fi
+
+WORK_TMP="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/hv-diff.XXXXXXXXXX")"
+chmod 700 "$WORK_TMP"
+trap 'rm -rf -- "$WORK_TMP"' EXIT INT TERM
+
+BUNDLED_SCRIPT="$WORK_TMP/$SCRIPT_NAME"
+TRACE_A_FILE="$(umask 077 && mktemp "$WORK_TMP/trace_a.XXXXXXXXXX")"
+TRACE_B_FILE="$(umask 077 && mktemp "$WORK_TMP/trace_b.XXXXXXXXXX")"
+chmod 600 "$TRACE_A_FILE" "$TRACE_B_FILE"
+
+RESOLVED_ZSH="$(resolve_zsh_bin)"
+"$RESOLVED_ZSH" -f "$BUNDLE_BIN" -o "$BUNDLED_SCRIPT" "$SCRIPT_REAL"
+
+[[ -f "$BUNDLED_SCRIPT" && ! -L "$BUNDLED_SCRIPT" ]] || { print -u2 -r -- "ERROR: bundled script missing or symlink: $BUNDLED_SCRIPT"; exit 2; }
+SCRIPT_SHA="$(sha256_file "$BUNDLED_SCRIPT")"
+SCRIPT_BODY="$(<"$BUNDLED_SCRIPT")"
+
+PRESERVED_HOME="${HV_PRESERVED_ORIG_HOME:-${HOME:-}}"
+typeset -a BASE_ENV=(
+  "PATH=$PATH"
+  "HV_PRESERVED_ORIG_HOME=$PRESERVED_HOME"
+)
+[[ -n "${HV_ARTIFACTS_DIR:-}" ]] && BASE_ENV+=( "HV_ARTIFACTS_DIR=${HV_ARTIFACTS_DIR:A}" )
+[[ -n "${HV_KEEP_ON_FAIL:-}" ]] && BASE_ENV+=( "HV_KEEP_ON_FAIL=$HV_KEEP_ON_FAIL" )
+[[ -n "${HV_EXTRA_SCRUB_GLOB:-}" ]] && BASE_ENV+=( "HV_EXTRA_SCRUB_GLOB=$HV_EXTRA_SCRUB_GLOB" )
+
+typeset -a ENV_A=( "${BASE_ENV[@]}" )
+typeset -a ENV_B=( "${BASE_ENV[@]}" )
+
+if [[ -n "$RECORD_CAST_DIR" ]]; then
+  CAST_DIR_REAL="${RECORD_CAST_DIR:A}"
+  mkdir -p -- "$CAST_DIR_REAL"
+  SAFE_A="${BIN_A_LABEL//[^a-zA-Z0-9._-]/_}"
+  SAFE_B="${BIN_B_LABEL//[^a-zA-Z0-9._-]/_}"
+  ENV_A+=( "HV_RECORD_CAST=$CAST_DIR_REAL/a-${SAFE_A}.cast" )
+  ENV_B+=( "HV_RECORD_CAST=$CAST_DIR_REAL/b-${SAFE_B}.cast" )
+fi
+
+RC_A=0
+[[ -f "$TRACE_A_FILE" && ! -L "$TRACE_A_FILE" ]] || { print -u2 -r -- "ERROR: unsafe trace A file: $TRACE_A_FILE"; exit 2; }
+env -i "${ENV_A[@]}" "$RESOLVED_ZSH" -f "$BUNDLED_SCRIPT" "$BIN_A_PATH" "${EXTRA_ARGS[@]}" >"$TRACE_A_FILE" 2>&1 || RC_A=$?
+[[ -f "$TRACE_A_FILE" && ! -L "$TRACE_A_FILE" ]] || { print -u2 -r -- "ERROR: trace A file missing or symlink: $TRACE_A_FILE"; exit 2; }
+TRACE_A="$(<"$TRACE_A_FILE")"
+
+RC_B=0
+[[ -f "$TRACE_B_FILE" && ! -L "$TRACE_B_FILE" ]] || { print -u2 -r -- "ERROR: unsafe trace B file: $TRACE_B_FILE"; exit 2; }
+env -i "${ENV_B[@]}" "$RESOLVED_ZSH" -f "$BUNDLED_SCRIPT" "$BIN_B_PATH" "${EXTRA_ARGS[@]}" >"$TRACE_B_FILE" 2>&1 || RC_B=$?
+[[ -f "$TRACE_B_FILE" && ! -L "$TRACE_B_FILE" ]] || { print -u2 -r -- "ERROR: trace B file missing or symlink: $TRACE_B_FILE"; exit 2; }
+TRACE_B="$(<"$TRACE_B_FILE")"
+
+if (( RC_A >= 2 || RC_B >= 2 )); then
+  print -u2 -r -- "ERROR: control failure during differential validation (rc_a=$RC_A, rc_b=$RC_B)"
+  print -u2 -r -- "=== TRACE A ($BIN_A_LABEL: $BIN_A_PATH, rc=$RC_A) ==="
+  print -u2 -r -- "$TRACE_A"
+  print -u2 -r -- "=== TRACE B ($BIN_B_LABEL: $BIN_B_PATH, rc=$RC_B) ==="
+  print -u2 -r -- "$TRACE_B"
+  exit 2
+fi
+
+extract_from() {
+  local text="$1" key="$2" line val
+  for line in ${(f)text}; do
+    if [[ "$line" == "${key}"[[:space:]]#:[[:space:]]#* ]]; then
+      val="${line#*:}"
+      val="${val##[[:space:]]#}"
+      print -r -- "${val%%[[:space:]]#}"
+      return 0
+    fi
+  done
+  print -r -- "n/a"
+}
+
+extract_sha() {
+  local text="$1" csha esha
+  csha="$(extract_from "$text" "client_sha256")"
+  esha="$(extract_from "$text" "entrypoint_sha256")"
+  if [[ -n "$csha" && "$csha" != "n/a" ]]; then
+    print -r -- "$csha"
+  elif [[ -n "$esha" && "$esha" != "n/a" ]]; then
+    print -r -- "$esha"
+  else
+    print -r -- "n/a"
+  fi
+}
+
+extract_bin_display() {
+  local text="$1" fallback="$2" entry
+  entry="$(extract_from "$text" "client_entrypoint")"
+  if [[ -n "$entry" && "$entry" != "n/a" ]]; then
+    print -r -- "${entry%% ->*}"
+  else
+    print -r -- "$fallback"
+  fi
+}
+
+summarize_controls() {
+  local text="$1" line
+  integer ctrl_pass=0 ctrl_total=0 seal_pass=0
+  for line in ${(f)text}; do
+    if [[ "$line" == \[CTRL-[^\]]#\]* ]]; then
+      (( ctrl_total += 1 ))
+      [[ "$line" == *:[[:space:]]#PASS* ]] && (( ctrl_pass += 1 ))
+    elif [[ "$line" == \[SEAL\]*:[[:space:]]#PASS* ]]; then
+      seal_pass=1
+    fi
+  done
+  if (( ctrl_total > 0 && seal_pass )); then
+    print -r -- "${ctrl_pass}/${ctrl_total} PASS + SEAL"
+  elif (( ctrl_total > 0 )); then
+    print -r -- "${ctrl_pass}/${ctrl_total} PASS"
+  elif (( seal_pass )); then
+    print -r -- "SEAL PASS"
+  else
+    print -r -- "PASS"
+  fi
+}
+
+VER_A="$(extract_from "$TRACE_A" "client_version")"
+VER_B="$(extract_from "$TRACE_B" "client_version")"
+SHA_A="$(extract_sha "$TRACE_A")"
+SHA_B="$(extract_sha "$TRACE_B")"
+SHA_A_SHORT="${SHA_A[1,16]}"
+SHA_B_SHORT="${SHA_B[1,16]}"
+DISP_BIN_A="$(extract_bin_display "$TRACE_A" "$BIN_A_PATH")"
+DISP_BIN_B="$(extract_bin_display "$TRACE_B" "$BIN_B_PATH")"
+CTRL_A="$(summarize_controls "$TRACE_A")"
+CTRL_B="$(summarize_controls "$TRACE_B")"
+OS_ARCH="$(extract_from "$TRACE_B" "os_arch")"
+ZSH_RAW="$(extract_from "$TRACE_B" "zsh_version")"
+ZSH_SHORT="${ZSH_RAW%% \(*}"
+
+(( RC_A == 0 )) && VERDICT_A="REMEDIATED" || VERDICT_A="REPRODUCED"
+(( RC_B == 0 )) && VERDICT_B="REMEDIATED" || VERDICT_B="REPRODUCED"
+
+if (( RC_A == 1 && RC_B == 0 )); then
+  OUTCOME_BADGE="**VERIFIED FIX (\`REPRODUCED -> REMEDIATED\`)**"
+elif (( RC_A == 0 && RC_B == 1 )); then
+  OUTCOME_BADGE="**REGRESSION DETECTED (\`REMEDIATED -> REPRODUCED\`)**"
+elif (( RC_A == 0 && RC_B == 0 )); then
+  OUTCOME_BADGE="**CONTINUITY VERIFIED (\`REMEDIATED -> REMEDIATED\`)**"
+else
+  OUTCOME_BADGE="**UNRESOLVED (\`REPRODUCED -> REPRODUCED\`)**"
+fi
+
+HEADLINE="${OUTCOME_BADGE} across \`${BIN_A_LABEL}\` (\`${VER_A}\`, \`${SHA_A_SHORT}\`) -> \`${BIN_B_LABEL}\` (\`${VER_B}\`, \`${SHA_B_SHORT}\`) on \`${OS_ARCH}\` (\`${ZSH_SHORT}\`, script SHA-256 \`${SCRIPT_SHA[1,16]}\`)"
+if [[ -n "$ISSUE_REF" ]]; then
+  HEADLINE+=" — ${ISSUE_REF}."
+else
+  HEADLINE+="."
+fi
+
+emit_diff_markdown() {
+  print -r -- "$HEADLINE"
+  print -r -- ""
+  if [[ -n "$SUMMARY_TEXT" ]]; then
+    print -r -- "$SUMMARY_TEXT"
+    print -r -- ""
+  fi
+  print -r -- "| Target | Binary | Version | Binary SHA-256 | Controls | Exit | Verdict |"
+  print -r -- "| :--- | :--- | :--- | :--- | :--- | :---: | :--- |"
+  print -r -- "| \`${BIN_A_LABEL}\` | \`${DISP_BIN_A}\` | \`${VER_A}\` | \`${SHA_A_SHORT}\` | \`${CTRL_A}\` | \`${RC_A}\` | \`${VERDICT_A}\` |"
+  print -r -- "| \`${BIN_B_LABEL}\` | \`${DISP_BIN_B}\` | \`${VER_B}\` | \`${SHA_B_SHORT}\` | \`${CTRL_B}\` | \`${RC_B}\` | \`${VERDICT_B}\` |"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Trace A — <code>${BIN_A_LABEL}</code> (<code>${VER_A}</code> · SHA-256 <code>${SHA_A}</code> · exit <code>${RC_A}</code> · <code>${VERDICT_A}</code>)</summary>"
+  print -r -- ""
+  print -r -- '```text'
+  print -r -- "$TRACE_A"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Trace B — <code>${BIN_B_LABEL}</code> (<code>${VER_B}</code> · SHA-256 <code>${SHA_B}</code> · exit <code>${RC_B}</code> · <code>${VERDICT_B}</code>)</summary>"
+  print -r -- ""
+  print -r -- '```text'
+  print -r -- "$TRACE_B"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Hermetic standalone <code>zsh -f</code> validation script (<code>env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME}</code> · SHA-256 <code>${SCRIPT_SHA}</code>)</summary>"
+  print -r -- ""
+  print -r -- '```zsh'
+  print -r -- "$SCRIPT_BODY"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+}
+
+if [[ -n "$OUTPUT_FILE" ]]; then
+  [[ ! -L "$OUTPUT_FILE" ]] || { print -u2 -r -- "ERROR: refusing to overwrite symlink output path: $OUTPUT_FILE"; exit 2; }
+  mkdir -p -- "${OUTPUT_FILE:h}"
+  TMP_MD="$(umask 077 && mktemp "${OUTPUT_FILE:h}/.hv-diff-md.XXXXXXXXXX")"
+  [[ -f "$TMP_MD" && ! -L "$TMP_MD" ]] || { print -u2 -r -- "ERROR: unsafe staging file: $TMP_MD"; exit 2; }
+  emit_diff_markdown > "$TMP_MD"
+  chmod 644 "$TMP_MD"
+  mv -f -- "$TMP_MD" "$OUTPUT_FILE"
+else
+  emit_diff_markdown
+fi
+
+if (( RC_B == 0 )); then
+  exit 0
+else
+  exit 1
+fi

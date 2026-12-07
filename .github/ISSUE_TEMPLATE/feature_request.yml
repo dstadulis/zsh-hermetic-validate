@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+
+name: Feature Request
+description: Propose a new terminal query handler, CLI capability, plugin integration, or formal theorem
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or TUI Validation Use Case
+      description: Which interactive CLI/TUI protocol behavior or workflow gap does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Hermetic Design
+      description: Describe how this fits within pure `env -i PATH="$PATH" zsh -f` (zero external runtime dependencies)
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Test & Formal Proof Impact
+      description: Note any updates to `tests/run_tests.zsh` or `lean/HermeticValidate/`
+    validations:
+      required: false

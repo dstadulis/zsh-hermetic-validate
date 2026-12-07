@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+
+# Zsh compiled wordcode & completion caches
+*.zwc
+*.zwc.old
+.zcompdump*
+
+# Hermetic validation traces, asciicast recordings & forensic artifacts
+*.cast
+/artifacts/
+*.tmp
+*.tmp*
+
+# Lean 4 / Lake generated build & manifest artifacts
+lean/.lake/
+lean/build/
+lean/lake-manifest.json
+.lake/
+
+# macOS & editor artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

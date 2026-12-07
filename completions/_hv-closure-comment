@@ -1,0 +1,24 @@
+#compdef hv-closure-comment
+# _hv-closure-comment — Zsh tab-completion specification for `hv-closure-comment`.
+# SPDX-License-Identifier: MIT
+
+_hv-closure-comment() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  _arguments -s -S \
+    '(- *)'{-h,--help}'[display usage information]' \
+    '(-i --issue)'{-i+,--issue=}'[issue reference (e.g. #1579 or org/repo#1579)]:issue reference:' \
+    '(-s --summary)'{-s+,--summary=}'[concise behavioral summary paragraph]:summary text:' \
+    '(-o --output)'{-o+,--output=}'[write Markdown closure comment to file]:output file:_files' \
+    "--record-cast=[record PTY session to asciicast v2 file]:asciicast file:_files -g '*.cast(-.)'" \
+    '--artifacts-dir=[directory to persist failure forensic artifacts]:artifacts directory:_files -/' \
+    "1:validation script:_files -g '*.zsh(-.)'" \
+    '*::validation script argument:_files'
+}
+
+_hv-closure-comment "$@"

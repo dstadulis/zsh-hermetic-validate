@@ -1,0 +1,39 @@
+#compdef hv-diff
+# _hv-diff — Zsh tab-completion specification for `hv-diff`.
+# SPDX-License-Identifier: MIT
+
+_hv_diff_bin_target() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  compset -P '*='
+  _alternative \
+    'commands:client executable command:_command_names -e' \
+    'files:client executable path:_files'
+}
+
+_hv-diff() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  _arguments -s -S \
+    '(- *)'{-h,--help}'[display usage information]' \
+    '(-a --bin-a)'{-a+,--bin-a=}'[baseline/target A binary (label=path)]:binary A (label=path): _hv_diff_bin_target' \
+    '(-b --bin-b)'{-b+,--bin-b=}'[candidate/target B binary (label=path)]:binary B (label=path): _hv_diff_bin_target' \
+    '(-i --issue)'{-i+,--issue=}'[issue reference (e.g. #1579 or org/repo#1579)]:issue reference:' \
+    '(-s --summary)'{-s+,--summary=}'[concise behavioral summary paragraph]:summary text:' \
+    '(-o --output)'{-o+,--output=}'[write differential Markdown report to file]:output file:_files' \
+    '--record-cast-dir=[directory to record A/B asciicast v2 traces]:cast output directory:_files -/' \
+    "1:validation script:_files -g '*.zsh(-.)'" \
+    '*::extra validation argument:_files'
+}
+
+_hv-diff "$@"

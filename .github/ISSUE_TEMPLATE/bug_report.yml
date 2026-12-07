@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: MIT
+
+name: Bug Report
+description: Report a defect in lib/hermetic_pty.zsh, bin/hv-*, completions, installers, or Lean proofs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please strip any personal home paths, hostnames, or tokens from pasted traces.
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Zsh Version
+      description: Output of `uname -srm` and `zsh --version`
+      placeholder: "Darwin 24.x arm64 / zsh 5.9"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - lib/hermetic_pty.zsh (session seal, zpty, query scanner, ANSI normalizer, .cast)
+        - bin/hv-bundle
+        - bin/hv-closure-comment
+        - bin/hv-diff
+        - zsh-hermetic-validate.plugin.zsh / completions/_hv-*
+        - install.sh / uninstall.sh
+        - lean/ (Lean 4 formal verification suite)
+        - Documentation / CI / Makefile
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Clean-Room Reproduction
+      description: Commands run (ideally under `env -i PATH="$PATH" zsh -f ...`)
+      render: sh
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include exit code (`0` REMEDIATED, `1` REPRODUCED, `2` CONTROL_FAIL) and redacted stderr/trace output
+    validations:
+      required: true

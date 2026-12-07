@@ -1,0 +1,190 @@
+#!/usr/bin/env zsh
+# SPDX-License-Identifier: MIT
+# hv-bundle — Inline lib/hermetic_pty.zsh into a modular .src.zsh validator to
+# produce a 100% self-contained, zero-dependency `zsh -f` validation script.
+emulate -LR zsh
+setopt errexit nounset pipefail no_aliases extendedglob no_bg_nice
+
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+REPO_ROOT="${0:A:h:h}"
+LIB_FILE="$REPO_ROOT/lib/hermetic_pty.zsh"
+
+usage() {
+  cat <<'EOF'
+Usage: hv-bundle [-o|--output <file>] [--check] [-h|--help] <input_script.zsh>
+
+Options:
+  -o, --output <file>  Write standalone bundled script to <file> (chmod +x) instead of stdout
+      --check          Verify <output> matches freshly bundled output byte-for-byte
+  -h, --help           Show this help text
+
+Exit codes:
+  0  Bundled successfully (or --check confirmed byte-for-byte parity).
+  1  --check detected drift or missing output target.
+  2  Invalid usage, missing input/library file, or zsh -f -n syntax failure.
+EOF
+}
+
+resolve_zsh_bin() {
+  local cand
+  for cand in "${ZSH_BIN:-}" "${ZSH:-}"; do
+    [[ -n "$cand" ]] || continue
+    if [[ "$cand" == */* ]]; then
+      [[ -f "$cand" && -x "$cand" ]] && { print -r -- "$cand"; return 0; }
+    elif whence -p "$cand" >/dev/null 2>&1; then
+      whence -p "$cand"
+      return 0
+    fi
+  done
+  whence -p zsh 2>/dev/null || print -r -- zsh
+}
+
+sha256_file() {
+  local target="$1" out=""
+  if whence -p shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 -- "$target")"
+  elif whence -p sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum -- "$target")"
+  else
+    print -u2 -r -- "ERROR: neither shasum nor sha256sum found on PATH"
+    exit 2
+  fi
+  print -r -- "${out%% *}"
+}
+
+OUTPUT_FILE=""
+CHECK_MODE=0
+INPUT_FILE=""
+
+while (( $# > 0 )); do
+  case "$1" in
+    -o|--output)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_FILE="${1#*=}"
+      shift
+      ;;
+    --check)
+      CHECK_MODE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while (( $# > 0 )); do
+        [[ -z "$INPUT_FILE" ]] || { print -u2 -r -- "ERROR: unexpected extra argument: $1"; exit 2; }
+        INPUT_FILE="$1"
+        shift
+      done
+      ;;
+    -*)
+      print -u2 -r -- "ERROR: unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "$INPUT_FILE" ]]; then
+        INPUT_FILE="$1"
+        shift
+      else
+        print -u2 -r -- "ERROR: unexpected extra argument: $1"
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+[[ -n "$INPUT_FILE" ]] || { usage >&2; exit 2; }
+[[ -f "$INPUT_FILE" ]] || { print -u2 -r -- "ERROR: input script not found: $INPUT_FILE"; exit 2; }
+[[ -f "$LIB_FILE" && ! -L "$LIB_FILE" ]] || { print -u2 -r -- "ERROR: library file not found or symlink: $LIB_FILE"; exit 2; }
+
+if (( CHECK_MODE )) && [[ -z "$OUTPUT_FILE" ]]; then
+  if [[ "$INPUT_FILE" == *.src.zsh ]]; then
+    OUTPUT_FILE="${INPUT_FILE%.src.zsh}.zsh"
+  else
+    print -u2 -r -- "ERROR: --check requires -o/--output <file> (or a *.src.zsh input)"
+    exit 2
+  fi
+fi
+
+INPUT_REAL="${INPUT_FILE:A}"
+[[ -f "$INPUT_REAL" && ! -L "$INPUT_REAL" ]] || { print -u2 -r -- "ERROR: input script does not resolve to a regular file: $INPUT_FILE"; exit 2; }
+
+LIB_SHA="$(sha256_file "$LIB_FILE")"
+LIB_BODY="$(<"$LIB_FILE")"
+if [[ "$LIB_BODY" == '#!'*$'\n'* ]]; then
+  LIB_BODY="${LIB_BODY#*$'\n'}"
+elif [[ "$LIB_BODY" == '#!'* ]]; then
+  LIB_BODY=""
+fi
+
+TMP_GEN="$(umask 077 && mktemp "${TMPDIR:-/tmp}/hv-bundle.XXXXXXXXXX")"
+chmod 600 "$TMP_GEN"
+TMP_STAGE=""
+trap 'rm -f -- "$TMP_GEN" ${TMP_STAGE:+"$TMP_STAGE"}' EXIT INT TERM
+[[ -f "$TMP_GEN" && ! -L "$TMP_GEN" ]] || { print -u2 -r -- "ERROR: unsafe temporary file: $TMP_GEN"; exit 2; }
+
+REPLACED=0
+{
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == [[:space:]]#(source|.)[[:space:]]##*hermetic_pty.zsh(|\"|\')(|[[:space:]\;\#]*) ]]; then
+      REPLACED=1
+      print -r -- "# --- BEGIN INLINED lib/hermetic_pty.zsh (SHA-256: $LIB_SHA) ---"
+      [[ -n "$LIB_BODY" ]] && print -r -- "$LIB_BODY"
+      print -r -- "# --- END INLINED lib/hermetic_pty.zsh ---"
+    else
+      print -r -- "$line"
+    fi
+  done < "$INPUT_REAL"
+} > "$TMP_GEN"
+
+# If already standalone (zero hermetic_pty.zsh source lines), preserve exact raw bytes.
+if (( ! REPLACED )); then
+  cp -- "$INPUT_REAL" "$TMP_GEN"
+  chmod 600 "$TMP_GEN"
+fi
+
+RESOLVED_ZSH="$(resolve_zsh_bin)"
+if ! "$RESOLVED_ZSH" -f -n "$TMP_GEN" 2>&1; then
+  print -u2 -r -- "ERROR: bundled output failed zsh -f -n syntax check (from $INPUT_FILE)"
+  exit 2
+fi
+
+if (( CHECK_MODE )); then
+  if [[ ! -f "$OUTPUT_FILE" ]]; then
+    print -u2 -r -- "DRIFT: bundled target missing: $OUTPUT_FILE"
+    exit 1
+  fi
+  if whence -p cmp >/dev/null 2>&1; then
+    if cmp -s "$TMP_GEN" "$OUTPUT_FILE"; then
+      exit 0
+    fi
+  else
+    if [[ "$(sha256_file "$TMP_GEN")" == "$(sha256_file "$OUTPUT_FILE")" ]]; then
+      exit 0
+    fi
+  fi
+  print -u2 -r -- "DRIFT: $OUTPUT_FILE is out of sync with $INPUT_FILE and lib/hermetic_pty.zsh"
+  exit 1
+fi
+
+if [[ -n "$OUTPUT_FILE" ]]; then
+  [[ ! -L "$OUTPUT_FILE" ]] || { print -u2 -r -- "ERROR: refusing to overwrite symlink output path: $OUTPUT_FILE"; exit 2; }
+  mkdir -p -- "${OUTPUT_FILE:h}"
+  TMP_STAGE="$(umask 077 && mktemp "${OUTPUT_FILE:h}/.hv-bundle.XXXXXXXXXX")"
+  [[ -f "$TMP_STAGE" && ! -L "$TMP_STAGE" ]] || { print -u2 -r -- "ERROR: unsafe staging file: $TMP_STAGE"; exit 2; }
+  cp -- "$TMP_GEN" "$TMP_STAGE"
+  chmod 755 "$TMP_STAGE"
+  mv -f -- "$TMP_STAGE" "$OUTPUT_FILE"
+  TMP_STAGE=""
+else
+  cat -- "$TMP_GEN"
+fi
