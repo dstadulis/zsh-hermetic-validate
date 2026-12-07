@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+name = "hermetic-validate"
+version = "0.2.0"
+defaultTargets = ["HermeticValidate", "hermetic-validate-verify"]
+
+[[lean_lib]]
+name = "HermeticValidate"
+
+[[lean_exe]]
+name = "hermetic-validate-verify"
+root = "Main"

@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zsh-matrix:
+    name: Zsh Suite, Bundler & Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Zsh (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+
+      - name: Run Zsh syntax, shadow-Makefile & permission lint
+        run: make lint
+
+      - name: Check bundled validator parity
+        run: |
+          ./bin/hv-bundle --check \
+            -o validations/antigravity-cli-1579/validate_issue_1579.zsh \
+            validations/antigravity-cli-1579/validate_issue_1579.src.zsh
+
+      - name: Run hermetic Zsh test suite
+        run: make test
+
+      - name: Verify .zwc wordcode compile and clean round-trip
+        run: |
+          make zcompile
+          test -s zsh-hermetic-validate.plugin.zsh.zwc
+          test -s lib/hermetic_pty.zsh.zwc
+          test -s completions/_hv-bundle.zwc
+          make clean
+          test -z "$(find . -path './.git' -prune -o -name '*.zwc' -print)"
+
+      - name: Verify clean-room installer & uninstaller round-trip
+        run: |
+          prefix_dir="$(mktemp -d "${TMPDIR:-/tmp}/hv-ci-prefix.XXXXXXXXXX")"
+          trap 'rm -rf "$prefix_dir"' EXIT
+          ./install.sh --dry-run --prefix "$prefix_dir"
+          test ! -e "$prefix_dir/bin"
+          ./install.sh --prefix "$prefix_dir"
+          ./install.sh --prefix "$prefix_dir"
+          for bin_name in hv-bundle hv-closure-comment hv-diff; do
+            test -L "$prefix_dir/bin/$bin_name"
+            test -x "$prefix_dir/bin/$bin_name"
+          done
+          for comp_name in _hv-bundle _hv-closure-comment _hv-diff; do
+            test -L "$prefix_dir/share/zsh/site-functions/$comp_name"
+          done
+          ./uninstall.sh --dry-run --prefix "$prefix_dir"
+          test -L "$prefix_dir/bin/hv-bundle"
+          ./uninstall.sh --prefix "$prefix_dir"
+          test -z "$(find "$prefix_dir" -mindepth 1)"
+          rm -rf "$prefix_dir"
+
+      - name: Verify git object integrity & clean working tree
+        run: |
+          git fsck --full --strict
+          test -z "$(git status --porcelain)"
+
+  lean-proofs:
+    name: Lean 4 Formal Proofs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Lean 4 toolchain via elan
+        run: |
+          cmp -s lean-toolchain lean/lean-toolchain
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '[:space:]' < lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Strict Lean 4 proof & soundness audit (nested comments + interpolations)
+        run: |
+          python3 -B - <<'PY'
+          import pathlib, re, sys
+
+          def strip_lean_comments_and_strings(src: str) -> str:
+              """Blank Lean comments and non-interpolated string text while keeping `{...}` interpolations."""
+              out = []
+              n = len(src)
+              i = 0
+              stack = ["code"]
+              brace_depths = []
+              comment_depth = 0
+
+              while i < n:
+                  ch = src[i]
+                  if comment_depth > 0:
+                      if ch == "/" and i + 1 < n and src[i + 1] == "-":
+                          comment_depth += 1
+                          out.extend([" ", " "])
+                          i += 2
+                      elif ch == "-" and i + 1 < n and src[i + 1] == "/":
+                          comment_depth -= 1
+                          out.extend([" ", " "])
+                          i += 2
+                      else:
+                          out.append("\n" if ch == "\n" else " ")
+                          i += 1
+                      continue
+
+                  mode = stack[-1]
+                  if mode == "code":
+                      if ch == "-" and i + 1 < n and src[i + 1] == "-":
+                          while i < n and src[i] != "\n":
+                              out.append(" ")
+                              i += 1
+                          continue
+                      if ch == "/" and i + 1 < n and src[i + 1] == "-":
+                          comment_depth = 1
+                          out.extend([" ", " "])
+                          i += 2
+                          continue
+                      if ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"):
+                          j = i + 1
+                          hashes = 0
+                          while j < n and src[j] == "#":
+                              hashes += 1
+                              j += 1
+                          if j < n and src[j] == '"':
+                              close_seq = '"' + ("#" * hashes)
+                              end = src.find(close_seq, j + 1)
+                              seg_end = n if end == -1 else end + len(close_seq)
+                              for k in range(i, seg_end):
+                                  out.append("\n" if src[k] == "\n" else " ")
+                              i = seg_end
+                              continue
+                      if ch == '"':
+                          is_interp = i >= 2 and src[i - 1] == "!" and (src[i - 2].isalnum() or src[i - 2] == "_")
+                          if is_interp:
+                              out[-1] = " "
+                              out[-2] = " "
+                              stack.append("interp_str")
+                          else:
+                              stack.append("plain_str")
+                          out.append(" ")
+                          i += 1
+                          continue
+                      if brace_depths:
+                          if ch == "{":
+                              brace_depths[-1] += 1
+                          elif ch == "}":
+                              brace_depths[-1] -= 1
+                              if brace_depths[-1] == 0:
+                                  brace_depths.pop()
+                                  stack.pop()
+                                  out.append(" ")
+                                  i += 1
+                                  continue
+                      out.append(ch)
+                      i += 1
+                  elif mode == "plain_str":
+                      if ch == "\\" and i + 1 < n:
+                          out.append(" ")
+                          out.append("\n" if src[i + 1] == "\n" else " ")
+                          i += 2
+                          continue
+                      if ch == '"':
+                          stack.pop()
+                      out.append("\n" if ch == "\n" else " ")
+                      i += 1
+                  elif mode == "interp_str":
+                      if ch == "\\" and i + 1 < n:
+                          out.append(" ")
+                          out.append("\n" if src[i + 1] == "\n" else " ")
+                          i += 2
+                          continue
+                      if ch == "{":
+                          stack.append("code")
+                          brace_depths.append(1)
+                          out.append(" ")
+                          i += 1
+                          continue
+                      if ch == '"':
+                          stack.pop()
+                      out.append("\n" if ch == "\n" else " ")
+                      i += 1
+
+              if comment_depth != 0 or len(stack) != 1:
+                  raise ValueError(f"unterminated comment or string literal (depth={comment_depth}, stack={stack})")
+              return "".join(out)
+
+          # Self-test the lexer against nested block comments and s!"{...}" escapes before scanning files.
+          assert "sorry" not in strip_lean_comments_and_strings("/- outer /- sorry -/ still comment -/ def x := 1")
+          assert "sorry" in strip_lean_comments_and_strings('def bad := s!"hello {sorry} world"')
+          assert "sorry" not in strip_lean_comments_and_strings('def ok := "literal sorry in string"')
+
+          lean_dir = pathlib.Path("lean")
+          target_dir = lean_dir / "HermeticValidate"
+          files = sorted(
+              p for p in lean_dir.rglob("*.lean")
+              if ".lake" not in p.parts and "build" not in p.parts
+          )
+          if not files or not target_dir.is_dir():
+              sys.exit("Expected Lean 4 proof modules under lean/HermeticValidate")
+
+          forbidden_kw = re.compile(
+              r"\b(sorry|sorryAx|admit|axiom|unsafe|partial|extern|implemented_by|elab|macro|skipKernelTC)\b"
+          )
+          forbidden_cmd = re.compile(r"(?<![A-Za-z0-9_])#eval\b")
+
+          violations = []
+          for path in files:
+              raw = path.read_text(encoding="utf-8")
+              if "-- SPDX-License-Identifier: MIT" not in "\n".join(raw.splitlines()[:5]):
+                  violations.append(f"{path}:1: missing '-- SPDX-License-Identifier: MIT' header")
+              stripped = strip_lean_comments_and_strings(raw)
+              for lineno, line in enumerate(stripped.splitlines(), start=1):
+                  for m in forbidden_kw.finditer(line):
+                      violations.append(f"{path}:{lineno}: forbidden token '{m.group(1)}'")
+                  for m in forbidden_cmd.finditer(line):
+                      violations.append(f"{path}:{lineno}: forbidden command '#eval'")
+
+          if violations:
+              sys.exit("\n".join(violations))
+          print(f"Audited {len(files)} Lean source file(s): 0 forbidden axioms, meta-escapes, or stubs.")
+          PY
+
+      - name: Build Lean 4 proofs & run verifier executable
+        run: |
+          cd lean
+          lake build
+          lake exe hermetic-validate-verify
+          lake exe hermetic-validate-verify --json
+
+      - name: Ensure working tree stays clean after Lake build
+        run: test -z "$(git status --porcelain)"
