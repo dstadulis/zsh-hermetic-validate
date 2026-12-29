@@ -1,8 +1,11 @@
 #!/usr/bin/env zsh
 # SPDX-License-Identifier: MIT
-# hv-diff — Differential A/B hermetic binary validator running the exact same
-# bundled `zsh -f` validation script against two client binaries and classifying
-# the epistemic transition (VERIFIED FIX / REGRESSION / CONTINUITY / UNRESOLVED).
+# hv-diff — Differential A/B hermetic validator & comparative issue reporter.
+# Runs the exact same bundled `zsh -f` script against two targets (`-a` and `-b`):
+#   - `--mode verify` (default): classifies epistemic transitions (VERIFIED FIX /
+#     REGRESSION / CONTINUITY / UNRESOLVED).
+#   - `--mode report`: enforces the differential issue-report gate (`rc_a == 0`
+#     and `rc_b == 1`) and emits a copy-pasteable GitHub New Issue Report.
 emulate -LR zsh
 setopt errexit nounset pipefail no_aliases extendedglob no_bg_nice
 
@@ -16,17 +19,31 @@ usage() {
 Usage: hv-diff -a|--bin-a <[label=]path> -b|--bin-b <[label=]path> [options] <validation_script.zsh> [-- <extra_args...>]
 
 Options:
-  -a, --bin-a <[label=]path>   Baseline / Target A client binary (optional label= prefix)
-  -b, --bin-b <[label=]path>   Candidate / Target B client binary (optional label= prefix)
-  -i, --issue <ref>            Issue reference (e.g. "#1579" or "org/repo#1579")
-  -s, --summary <text>         Optional concise summary paragraph
-  -o, --output <file>          Write differential GFM report to <file> instead of stdout
-      --record-cast-dir <dir>  Write `a-<label>.cast` and `b-<label>.cast` into <dir>
-  -h, --help                   Show this help text
+  -a, --bin-a, --baseline <[label=]path>  Baseline / Target A executable or source script (optional label= prefix)
+  -b, --bin-b, --subject  <[label=]path>  Candidate / Target B executable or source script (optional label= prefix)
+  -m, --mode <verify|report>              Operating mode: verify (default) or report (comparative new-issue report)
+      --report, --issue-report            Shorthand for --mode report
+  -i, --issue <ref>                       Existing issue reference (e.g. "#1579" or "org/repo#1579")
+  -r, --repo <owner/repo>                 Target repository reference (e.g. "org/repo")
+  -t, --title <text>                      Optional Markdown H1 title (report mode)
+  -s, --summary <text>                    Optional concise behavioral summary paragraph
+      --expected <text>                   Expected behavior paragraph (report mode)
+      --actual <text>                     Actual defective behavior paragraph (report mode)
+      --repro-cmd <cmd>                   Original user-facing failing command (report mode)
+  -o, --output <file>                     Write differential GFM report to <file> instead of stdout
+      --record-cast-dir <dir>             Write `a-<label>.cast` and `b-<label>.cast` into <dir>
+      --redact-home                       Redact host $HOME prefix to `~` in emitted Markdown (default on in report mode)
+      --no-redact-home                    Disable host $HOME redaction in emitted Markdown
+  -h, --help                              Show this help text
 
-Exit codes:
+Exit codes (--mode verify):
   0  Both runs passed experimental controls and Target B exited 0 (REMEDIATED).
   1  Both runs passed experimental controls and Target B exited 1 (REPRODUCED).
+  2  Invalid usage, bundling error, or either run failed controls (rc_a >= 2 or rc_b >= 2).
+
+Exit codes (--mode report):
+  0  Baseline A passed (rc_a=0), Subject B reproduced defect (rc_b=1), and issue report was emitted.
+  1  Differential issue-report gate not satisfied (rc_a != 0 or rc_b != 1); report refused.
   2  Invalid usage, bundling error, or either run failed controls (rc_a >= 2 or rc_b >= 2).
 EOF
 }
@@ -60,31 +77,52 @@ sha256_file() {
 
 BIN_A_SPEC=""
 BIN_B_SPEC=""
+MODE="verify"
 ISSUE_REF=""
+TARGET_REPO=""
+REPORT_TITLE=""
 SUMMARY_TEXT=""
+EXPECTED_TEXT=""
+ACTUAL_TEXT=""
+REPRO_CMD=""
 OUTPUT_FILE=""
 RECORD_CAST_DIR=""
+REDACT_HOME_SET=0
+REDACT_HOME=0
 SCRIPT_PATH=""
 typeset -a EXTRA_ARGS=()
 
 while (( $# > 0 )); do
   case "$1" in
-    -a|--bin-a)
+    -a|--bin-a|--baseline)
       (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
       BIN_A_SPEC="$2"
       shift 2
       ;;
-    --bin-a=*)
+    --bin-a=*|--baseline=*)
       BIN_A_SPEC="${1#*=}"
       shift
       ;;
-    -b|--bin-b)
+    -b|--bin-b|--subject)
       (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
       BIN_B_SPEC="$2"
       shift 2
       ;;
-    --bin-b=*)
+    --bin-b=*|--subject=*)
       BIN_B_SPEC="${1#*=}"
+      shift
+      ;;
+    -m|--mode)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      MODE="$2"
+      shift 2
+      ;;
+    --mode=*)
+      MODE="${1#*=}"
+      shift
+      ;;
+    --report|--issue-report)
+      MODE="report"
       shift
       ;;
     -i|--issue)
@@ -96,6 +134,24 @@ while (( $# > 0 )); do
       ISSUE_REF="${1#*=}"
       shift
       ;;
+    -r|--repo)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      TARGET_REPO="$2"
+      shift 2
+      ;;
+    --repo=*)
+      TARGET_REPO="${1#*=}"
+      shift
+      ;;
+    -t|--title)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      REPORT_TITLE="$2"
+      shift 2
+      ;;
+    --title=*)
+      REPORT_TITLE="${1#*=}"
+      shift
+      ;;
     -s|--summary)
       (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
       SUMMARY_TEXT="$2"
@@ -103,6 +159,33 @@ while (( $# > 0 )); do
       ;;
     --summary=*)
       SUMMARY_TEXT="${1#*=}"
+      shift
+      ;;
+    --expected)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      EXPECTED_TEXT="$2"
+      shift 2
+      ;;
+    --expected=*)
+      EXPECTED_TEXT="${1#*=}"
+      shift
+      ;;
+    --actual)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      ACTUAL_TEXT="$2"
+      shift 2
+      ;;
+    --actual=*)
+      ACTUAL_TEXT="${1#*=}"
+      shift
+      ;;
+    --repro-cmd)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      REPRO_CMD="$2"
+      shift 2
+      ;;
+    --repro-cmd=*)
+      REPRO_CMD="${1#*=}"
       shift
       ;;
     -o|--output)
@@ -121,6 +204,16 @@ while (( $# > 0 )); do
       ;;
     --record-cast-dir=*)
       RECORD_CAST_DIR="${1#*=}"
+      shift
+      ;;
+    --redact-home)
+      REDACT_HOME_SET=1
+      REDACT_HOME=1
+      shift
+      ;;
+    --no-redact-home)
+      REDACT_HOME_SET=1
+      REDACT_HOME=0
       shift
       ;;
     -h|--help)
@@ -148,6 +241,19 @@ while (( $# > 0 )); do
       ;;
   esac
 done
+
+case "$MODE" in
+  verify|report) ;;
+  *)
+    print -u2 -r -- "ERROR: invalid --mode '$MODE' (expected 'verify' or 'report')"
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if (( ! REDACT_HOME_SET )) && [[ "$MODE" == "report" ]]; then
+  REDACT_HOME=1
+fi
 
 [[ -n "$BIN_A_SPEC" && -n "$BIN_B_SPEC" && -n "$SCRIPT_PATH" ]] || { usage >&2; exit 2; }
 [[ -f "$SCRIPT_PATH" ]] || { print -u2 -r -- "ERROR: validation script not found: $SCRIPT_PATH"; exit 2; }
@@ -243,6 +349,57 @@ if (( RC_A >= 2 || RC_B >= 2 )); then
   exit 2
 fi
 
+if [[ "$MODE" == "report" ]]; then
+  if (( ! (RC_A == 0 && RC_B == 1) )); then
+    if (( RC_B == 0 )); then
+      print -u2 -r -- "ERROR: subject B ($BIN_B_LABEL) exited 0 (REMEDIATED — defect did not reproduce); refusing to emit a false differential issue report (rc_a=$RC_A, rc_b=$RC_B)."
+    else
+      print -u2 -r -- "ERROR: baseline A ($BIN_A_LABEL) did not pass (rc_a=$RC_A, rc_b=$RC_B); refusing to emit differential issue report (use hv-issue-report in single-target mode when no passing baseline exists)."
+    fi
+    print -u2 -r -- "=== TRACE A ($BIN_A_LABEL: $BIN_A_PATH, rc=$RC_A) ==="
+    print -u2 -r -- "$TRACE_A"
+    print -u2 -r -- "=== TRACE B ($BIN_B_LABEL: $BIN_B_PATH, rc=$RC_B) ==="
+    print -u2 -r -- "$TRACE_B"
+    exit 1
+  fi
+fi
+
+redact_home() {
+  local text="$1"
+  (( REDACT_HOME )) || { print -r -- "$text"; return 0; }
+  local h_raw="${PRESERVED_HOME%/}"
+  local h_real="" pat=""
+  [[ -n "$h_raw" && -e "$h_raw" ]] && h_real="${h_raw:A}"
+  h_real="${h_real%/}"
+  if [[ -n "$h_real" && "$h_real" != "/" ]]; then
+    pat="${h_real}/"
+    text="${text//"${pat}"/~/}"
+    [[ "$text" == "$h_real" ]] && text="~"
+  fi
+  if [[ -n "$h_raw" && "$h_raw" != "/" && "$h_raw" != "$h_real" ]]; then
+    pat="${h_raw}/"
+    text="${text//"${pat}"/~/}"
+    [[ "$text" == "$h_raw" ]] && text="~"
+  fi
+  print -r -- "$text"
+}
+
+format_shell_arg() {
+  local arg="$1"
+  if [[ "$arg" == \~/* ]]; then
+    local tail="${arg#\~/}"
+    if [[ "$tail" == [A-Za-z0-9._/@:+-]## ]]; then
+      print -r -- "~/$tail"
+    else
+      print -r -- "~/${(q)tail}"
+    fi
+  elif [[ "$arg" == [A-Za-z0-9._/@:+-]## ]]; then
+    print -r -- "$arg"
+  else
+    print -r -- "${(q)arg}"
+  fi
+}
+
 extract_from() {
   local text="$1" key="$2" line val
   for line in ${(f)text}; do
@@ -307,60 +464,77 @@ SHA_A="$(extract_sha "$TRACE_A")"
 SHA_B="$(extract_sha "$TRACE_B")"
 SHA_A_SHORT="${SHA_A[1,16]}"
 SHA_B_SHORT="${SHA_B[1,16]}"
-DISP_BIN_A="$(extract_bin_display "$TRACE_A" "$BIN_A_PATH")"
-DISP_BIN_B="$(extract_bin_display "$TRACE_B" "$BIN_B_PATH")"
+DISP_BIN_A="$(redact_home "$(extract_bin_display "$TRACE_A" "$BIN_A_PATH")")"
+DISP_BIN_B="$(redact_home "$(extract_bin_display "$TRACE_B" "$BIN_B_PATH")")"
 CTRL_A="$(summarize_controls "$TRACE_A")"
 CTRL_B="$(summarize_controls "$TRACE_B")"
 OS_ARCH="$(extract_from "$TRACE_B" "os_arch")"
 ZSH_RAW="$(extract_from "$TRACE_B" "zsh_version")"
 ZSH_SHORT="${ZSH_RAW%% \(*}"
+TRACE_A_DISP="$(redact_home "$TRACE_A")"
+TRACE_B_DISP="$(redact_home "$TRACE_B")"
+SUMMARY_DISP="$(redact_home "$SUMMARY_TEXT")"
+EXPECTED_DISP="$(redact_home "$EXPECTED_TEXT")"
+ACTUAL_DISP="$(redact_home "$ACTUAL_TEXT")"
+REPRO_CMD_DISP="$(redact_home "$REPRO_CMD")"
 
-(( RC_A == 0 )) && VERDICT_A="REMEDIATED" || VERDICT_A="REPRODUCED"
-(( RC_B == 0 )) && VERDICT_B="REMEDIATED" || VERDICT_B="REPRODUCED"
-
-if (( RC_A == 1 && RC_B == 0 )); then
-  OUTCOME_BADGE="**VERIFIED FIX (\`REPRODUCED -> REMEDIATED\`)**"
-elif (( RC_A == 0 && RC_B == 1 )); then
-  OUTCOME_BADGE="**REGRESSION DETECTED (\`REMEDIATED -> REPRODUCED\`)**"
-elif (( RC_A == 0 && RC_B == 0 )); then
-  OUTCOME_BADGE="**CONTINUITY VERIFIED (\`REMEDIATED -> REMEDIATED\`)**"
-else
-  OUTCOME_BADGE="**UNRESOLVED (\`REPRODUCED -> REPRODUCED\`)**"
+EXTRA_ARGS_RENDER=""
+if (( ${#EXTRA_ARGS[@]} > 0 )); then
+  _ea=""
+  for _ea in "${EXTRA_ARGS[@]}"; do
+    EXTRA_ARGS_RENDER+=" $(format_shell_arg "$(redact_home "$_ea")")"
+  done
 fi
 
-HEADLINE="${OUTCOME_BADGE} across \`${BIN_A_LABEL}\` (\`${VER_A}\`, \`${SHA_A_SHORT}\`) -> \`${BIN_B_LABEL}\` (\`${VER_B}\`, \`${SHA_B_SHORT}\`) on \`${OS_ARCH}\` (\`${ZSH_SHORT}\`, script SHA-256 \`${SCRIPT_SHA[1,16]}\`)"
-if [[ -n "$ISSUE_REF" ]]; then
-  HEADLINE+=" — ${ISSUE_REF}."
-else
-  HEADLINE+="."
-fi
+emit_verify_markdown() {
+  local verdict_a verdict_b outcome_badge headline
+  (( RC_A == 0 )) && verdict_a="REMEDIATED" || verdict_a="REPRODUCED"
+  (( RC_B == 0 )) && verdict_b="REMEDIATED" || verdict_b="REPRODUCED"
 
-emit_diff_markdown() {
-  print -r -- "$HEADLINE"
+  if (( RC_A == 1 && RC_B == 0 )); then
+    outcome_badge="**VERIFIED FIX (\`REPRODUCED -> REMEDIATED\`)**"
+  elif (( RC_A == 0 && RC_B == 1 )); then
+    outcome_badge="**REGRESSION DETECTED (\`REMEDIATED -> REPRODUCED\`)**"
+  elif (( RC_A == 0 && RC_B == 0 )); then
+    outcome_badge="**CONTINUITY VERIFIED (\`REMEDIATED -> REMEDIATED\`)**"
+  else
+    outcome_badge="**UNRESOLVED (\`REPRODUCED -> REPRODUCED\`)**"
+  fi
+
+  headline="${outcome_badge} across \`${BIN_A_LABEL}\` (\`${VER_A}\`, \`${SHA_A_SHORT}\`) -> \`${BIN_B_LABEL}\` (\`${VER_B}\`, \`${SHA_B_SHORT}\`) on \`${OS_ARCH}\` (\`${ZSH_SHORT}\`, script SHA-256 \`${SCRIPT_SHA[1,16]}\`)"
+  if [[ -n "$ISSUE_REF" ]]; then
+    headline+=" — ${ISSUE_REF}."
+  elif [[ -n "$TARGET_REPO" ]]; then
+    headline+=" — \`${TARGET_REPO}\`."
+  else
+    headline+="."
+  fi
+
+  print -r -- "$headline"
   print -r -- ""
-  if [[ -n "$SUMMARY_TEXT" ]]; then
-    print -r -- "$SUMMARY_TEXT"
+  if [[ -n "$SUMMARY_DISP" ]]; then
+    print -r -- "$SUMMARY_DISP"
     print -r -- ""
   fi
   print -r -- "| Target | Binary | Version | Binary SHA-256 | Controls | Exit | Verdict |"
   print -r -- "| :--- | :--- | :--- | :--- | :--- | :---: | :--- |"
-  print -r -- "| \`${BIN_A_LABEL}\` | \`${DISP_BIN_A}\` | \`${VER_A}\` | \`${SHA_A_SHORT}\` | \`${CTRL_A}\` | \`${RC_A}\` | \`${VERDICT_A}\` |"
-  print -r -- "| \`${BIN_B_LABEL}\` | \`${DISP_BIN_B}\` | \`${VER_B}\` | \`${SHA_B_SHORT}\` | \`${CTRL_B}\` | \`${RC_B}\` | \`${VERDICT_B}\` |"
+  print -r -- "| \`${BIN_A_LABEL}\` | \`${DISP_BIN_A}\` | \`${VER_A}\` | \`${SHA_A_SHORT}\` | \`${CTRL_A}\` | \`${RC_A}\` | \`${verdict_a}\` |"
+  print -r -- "| \`${BIN_B_LABEL}\` | \`${DISP_BIN_B}\` | \`${VER_B}\` | \`${SHA_B_SHORT}\` | \`${CTRL_B}\` | \`${RC_B}\` | \`${verdict_b}\` |"
   print -r -- ""
   print -r -- "<details>"
-  print -r -- "<summary>Trace A — <code>${BIN_A_LABEL}</code> (<code>${VER_A}</code> · SHA-256 <code>${SHA_A}</code> · exit <code>${RC_A}</code> · <code>${VERDICT_A}</code>)</summary>"
+  print -r -- "<summary>Trace A — <code>${BIN_A_LABEL}</code> (<code>${VER_A}</code> · SHA-256 <code>${SHA_A}</code> · exit <code>${RC_A}</code> · <code>${verdict_a}</code>)</summary>"
   print -r -- ""
   print -r -- '```text'
-  print -r -- "$TRACE_A"
+  print -r -- "$TRACE_A_DISP"
   print -r -- '```'
   print -r -- ""
   print -r -- "</details>"
   print -r -- ""
   print -r -- "<details>"
-  print -r -- "<summary>Trace B — <code>${BIN_B_LABEL}</code> (<code>${VER_B}</code> · SHA-256 <code>${SHA_B}</code> · exit <code>${RC_B}</code> · <code>${VERDICT_B}</code>)</summary>"
+  print -r -- "<summary>Trace B — <code>${BIN_B_LABEL}</code> (<code>${VER_B}</code> · SHA-256 <code>${SHA_B}</code> · exit <code>${RC_B}</code> · <code>${verdict_b}</code>)</summary>"
   print -r -- ""
   print -r -- '```text'
-  print -r -- "$TRACE_B"
+  print -r -- "$TRACE_B_DISP"
   print -r -- '```'
   print -r -- ""
   print -r -- "</details>"
@@ -375,19 +549,124 @@ emit_diff_markdown() {
   print -r -- "</details>"
 }
 
+emit_report_markdown() {
+  local headline ref_suffix=""
+  local arg_a arg_b
+  arg_a="$(format_shell_arg "$DISP_BIN_A")"
+  arg_b="$(format_shell_arg "$DISP_BIN_B")"
+
+  if [[ -n "$TARGET_REPO" && -n "$ISSUE_REF" ]]; then
+    ref_suffix=" — \`${TARGET_REPO}\` (${ISSUE_REF})."
+  elif [[ -n "$TARGET_REPO" ]]; then
+    ref_suffix=" — \`${TARGET_REPO}\`."
+  elif [[ -n "$ISSUE_REF" ]]; then
+    ref_suffix=" — ${ISSUE_REF}."
+  else
+    ref_suffix="."
+  fi
+
+  headline="**NEW ISSUE REPRODUCED vs. BASELINE (\`BASELINE PASS -> SUBJECT REPRODUCED\`)** across baseline \`${BIN_A_LABEL}\` (\`${VER_A}\`, \`${SHA_A_SHORT}\`) vs. subject \`${BIN_B_LABEL}\` (\`${VER_B}\`, \`${SHA_B_SHORT}\`) on \`${OS_ARCH}\` (\`${ZSH_SHORT}\`, reproducer SHA-256 \`${SCRIPT_SHA[1,16]}\`)${ref_suffix}"
+
+  if [[ -n "$REPORT_TITLE" ]]; then
+    print -r -- "# ${REPORT_TITLE}"
+    print -r -- ""
+  fi
+  print -r -- "$headline"
+  print -r -- ""
+  if [[ -n "$SUMMARY_DISP" ]]; then
+    print -r -- "$SUMMARY_DISP"
+    print -r -- ""
+  fi
+  if [[ -n "$REPRO_CMD_DISP" ]]; then
+    print -r -- "### Failing Command"
+    print -r -- ""
+    print -r -- '```sh'
+    print -r -- "$REPRO_CMD_DISP"
+    print -r -- '```'
+    print -r -- ""
+  fi
+  if [[ -n "$EXPECTED_DISP" ]]; then
+    print -r -- "### Expected Behavior"
+    print -r -- ""
+    print -r -- "$EXPECTED_DISP"
+    print -r -- ""
+  fi
+  if [[ -n "$ACTUAL_DISP" ]]; then
+    print -r -- "### Actual Behavior"
+    print -r -- ""
+    print -r -- "$ACTUAL_DISP"
+    print -r -- ""
+  fi
+  print -r -- "### Differential Provenance & Verdict"
+  print -r -- ""
+  print -r -- "| Role | Target | Entrypoint | Version | SHA-256 | Controls | Exit | Verdict |"
+  print -r -- "| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- |"
+  print -r -- "| Baseline (\`A\`) | \`${BIN_A_LABEL}\` | \`${DISP_BIN_A}\` | \`${VER_A}\` | \`${SHA_A_SHORT}\` | \`${CTRL_A}\` | \`${RC_A}\` | \`PASS\` |"
+  print -r -- "| Subject (\`B\`) | \`${BIN_B_LABEL}\` | \`${DISP_BIN_B}\` | \`${VER_B}\` | \`${SHA_B_SHORT}\` | \`${CTRL_B}\` | \`${RC_B}\` | \`REPRODUCED\` |"
+  print -r -- ""
+  print -r -- "### How to Replicate Hermetically"
+  print -r -- ""
+  print -r -- "Save the standalone script from the collapsible section below as \`${SCRIPT_NAME}\` and run it in a clean-room \`env -i zsh -f\` environment (zero external harness dependencies, zero host \`\$HOME\` mutations):"
+  print -r -- ""
+  print -r -- '```sh'
+  print -r -- "# 1. Confirm baseline passes (exits 0):"
+  print -r -- "env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME} ${arg_a}${EXTRA_ARGS_RENDER}"
+  print -r -- ""
+  print -r -- "# 2. Reproduce defect on subject (exits 1):"
+  print -r -- "env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME} ${arg_b}${EXTRA_ARGS_RENDER}"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Trace A (Baseline) — <code>${BIN_A_LABEL}</code> (<code>${VER_A}</code> · SHA-256 <code>${SHA_A}</code> · exit <code>${RC_A}</code> · <code>PASS</code>)</summary>"
+  print -r -- ""
+  print -r -- '```text'
+  print -r -- "$TRACE_A_DISP"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Trace B (Subject) — <code>${BIN_B_LABEL}</code> (<code>${VER_B}</code> · SHA-256 <code>${SHA_B}</code> · exit <code>${RC_B}</code> · <code>REPRODUCED</code>)</summary>"
+  print -r -- ""
+  print -r -- '```text'
+  print -r -- "$TRACE_B_DISP"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Hermetic standalone <code>zsh -f</code> reproducer script (<code>env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME}</code> · SHA-256 <code>${SCRIPT_SHA}</code>)</summary>"
+  print -r -- ""
+  print -r -- '```zsh'
+  print -r -- "$SCRIPT_BODY"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+}
+
+emit_markdown() {
+  if [[ "$MODE" == "report" ]]; then
+    emit_report_markdown
+  else
+    emit_verify_markdown
+  fi
+}
+
 if [[ -n "$OUTPUT_FILE" ]]; then
   [[ ! -L "$OUTPUT_FILE" ]] || { print -u2 -r -- "ERROR: refusing to overwrite symlink output path: $OUTPUT_FILE"; exit 2; }
   mkdir -p -- "${OUTPUT_FILE:h}"
   TMP_MD="$(umask 077 && mktemp "${OUTPUT_FILE:h}/.hv-diff-md.XXXXXXXXXX")"
   [[ -f "$TMP_MD" && ! -L "$TMP_MD" ]] || { print -u2 -r -- "ERROR: unsafe staging file: $TMP_MD"; exit 2; }
-  emit_diff_markdown > "$TMP_MD"
+  emit_markdown > "$TMP_MD"
   chmod 644 "$TMP_MD"
   mv -f -- "$TMP_MD" "$OUTPUT_FILE"
 else
-  emit_diff_markdown
+  emit_markdown
 fi
 
-if (( RC_B == 0 )); then
+if [[ "$MODE" == "report" ]]; then
+  exit 0
+elif (( RC_B == 0 )); then
   exit 0
 else
   exit 1

@@ -8,16 +8,16 @@ setopt errexit nounset pipefail extended_glob
 export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 readonly REPO_DIR="${0:A:h}"
-readonly -a HV_BINS=(hv-bundle hv-closure-comment hv-diff)
-readonly -a HV_COMPS=(_hv-bundle _hv-closure-comment _hv-diff)
+readonly -a HV_BINS=(hv-bundle hv-closure-comment hv-diff hv-issue-report)
+readonly -a HV_COMPS=(_hv-bundle _hv-closure-comment _hv-diff _hv-issue-report)
 
 usage() {
   cat <<'EOF'
 Usage: ./uninstall.sh [options]
 
 Cleanly removes `zsh-hermetic-validate` symlinks pointing into this repository:
-  - With `--prefix <dir>`: removes `<dir>/bin/{hv-bundle,hv-closure-comment,hv-diff}`
-    and `<dir>/share/zsh/site-functions/{_hv-bundle,_hv-closure-comment,_hv-diff}`
+  - With `--prefix <dir>`: removes `<dir>/bin/{hv-bundle,hv-closure-comment,hv-diff,hv-issue-report}`
+    and `<dir>/share/zsh/site-functions/{_hv-bundle,_hv-closure-comment,_hv-diff,_hv-issue-report}`
   - With `--omz`: removes `$ZSH_CUSTOM/plugins/zsh-hermetic-validate`
   - Without `--prefix` or `--omz`: removes repository symlinks from Oh My Zsh
     (`$ZSH_CUSTOM`) and/or `~/.local/{bin,share/zsh/site-functions}`
