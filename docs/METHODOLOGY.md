@@ -77,11 +77,11 @@ Lipgloss diff-renderers frequently position tokens using CSI Cursor Forward (`\e
 ## 3. Refutation-Hardened Validation Traces & Forensics
 
 Every validation trace enforces five layers of experimental control:
-1. **`hv_provenance`**: Unwraps `exec "..."` package-manager wrapper scripts to record SHA-256 digests of both the entrypoint and underlying Mach-O/ELF binary alongside `--version`, `uname -srm`, `zsh --version`, and UTC timestamp.
-2. **`[CTRL-1]` Anti-Vacuity Subsystem Check**: Proves pre-seeded configuration activated the target mode (e.g. Vim `NORMAL` -> `'i'` -> `-- INSERT --` -> `Esc` -> `NORMAL`).
-3. **`[CTRL-2]` Negative Control**: Proves non-submitting inputs (`0x0a` `Ctrl+J` `KeyInsertNewline` + `Esc` cancel) do **not** trigger execution.
-4. **`[CTRL-3]` Scope / Routing Restoration**: Proves exiting a transient mode restores prior modal keybindings (`ResetVimRouting()`).
-5. **`[TEST-*]` + `[SEAL]`**: Asserts both in-band PTY rendering (`●`) and out-of-band `$HV_NONCE:$HV_SESSION_REAL` regular-file evidence, followed by `hv_assert_seal`.
+1. **`hv_provenance` / `hv_provenance_source`**: For executables, `hv_provenance` resolves bare `PATH` commands and unwraps `exec "..."` package-manager wrappers to record SHA-256 digests of both the entrypoint and underlying Mach-O/ELF binary alongside `--version`, `uname -srm`, `zsh --version`, and UTC timestamp. For sourced Zsh plugins and shell functions (non-executable `.zsh` files), `hv_provenance_source <file> <symbol> [version_flag]` hashes the source file directly and queries `<symbol> <version_flag>` inside a clean `zsh -f` subshell.
+2. **`[CTRL-1]` Anti-Vacuity Subsystem Check**: Proves pre-seeded configuration activated the target mode (e.g. Vim `NORMAL` -> `'i'` -> `-- INSERT --` -> `Esc` -> `NORMAL`, or a clean-fixture baseline operation succeeding).
+3. **`[CTRL-2]` Negative Control**: Proves non-submitting or invalid inputs do **not** bypass expected guards.
+4. **`[CTRL-3]` Scope / Routing Restoration**: Proves exiting a transient mode restores prior keybinding or state scope (when applicable).
+5. **`[TEST-*]` + `[SEAL]`**: Asserts observable defect/fix evidence, followed by `hv_assert_seal` (or `hv_assert_seal --no-pty` for non-interactive batch CLI reproducers that never spawn `hv_pty_start`).
 
 ### Tri-State Exit Code Contract
 
@@ -98,24 +98,28 @@ Every validation trace enforces five layers of experimental control:
 
 ---
 
-## 4. Modular Bundling, Closure Comments & Differential Validation
+## 4. Modular Bundling, New-Issue Reporting, Closure Comments & Differential Validation
 
 1. **Modular Source + Standalone Bundle ([`bin/hv-bundle`](../bin/hv-bundle))**:
    Author concise `.src.zsh` scripts sourcing `lib/hermetic_pty.zsh` (e.g. [`validate_issue_1579.src.zsh`](../validations/antigravity-cli-1579/validate_issue_1579.src.zsh)), then compile standalone zero-dependency scripts with `hv-bundle -o <out.zsh> <in.src.zsh>`. `hv-bundle --check` verifies byte-for-byte parity in `make lint` and CI.
-2. **Closure / Reproduction Issue Comments ([`bin/hv-closure-comment`](../bin/hv-closure-comment))**:
+2. **Hermetic New-Issue Reporting ([`bin/hv-issue-report`](../bin/hv-issue-report))**:
+   Covers the **discovery & disclosure** stage of the issue lifecycle before any fix or issue number exists. Bundles the reproducer once, runs it in clean-room `env -i PATH="$PATH" zsh -f`, redacts host `$HOME` to `~` by default (`--redact-home` / `--no-redact-home`), and enforces the formally verified issue-report gates:
+   - **Single-target mode**: accepts **only** `rc == 1` (`REPRODUCED` under passing controls + `[SEAL]`), rejecting both `rc == 0` (false bug reports, `exit 1`) and `rc >= 2` (`CONTROL_FAIL`, `exit 2`).
+   - **Comparative mode (`-a` + `-b`)**: delegates to `hv-diff --mode report`, requiring passing baseline `A` (`rc_a == 0`) and failing subject `B` (`rc_b == 1`) before emitting a copy-pasteable GitHub issue body with replication commands and the verbatim standalone `<details>` script.
+3. **Closure / Reproduction Issue Comments ([`bin/hv-closure-comment`](../bin/hv-closure-comment))**:
    Automatically bundles modular `.src.zsh` inputs into an ephemeral standalone `.zsh` script, runs that exact standalone artifact under `env -i PATH="$PATH" HV_PRESERVED_ORIG_HOME=... zsh -f`, aborts with `exit 2` if `rc >= 2` (`CONTROL_FAIL`), and emits a GFM report whose `<details>` block embeds the standalone script verbatim so anyone can copy-paste and run it outside the repository.
-3. **Differential A/B Validation ([`bin/hv-diff`](../bin/hv-diff))**:
-   Bundles the validator once and executes it identically against `-a <[label=]bin_a>` and `-b <[label=]bin_b>`, rejecting `rc_a >= 2 || rc_b >= 2` (`exit 2`) and emitting a GFM comparison table + collapsible traces classifying `1 -> 0` (`VERIFIED FIX`), `0 -> 1` (`REGRESSION DETECTED`), `0 -> 0` (`CONTINUITY VERIFIED`), or `1 -> 1` (`UNRESOLVED`).
+4. **Differential A/B Validation & Comparative Reporting ([`bin/hv-diff`](../bin/hv-diff))**:
+   Bundles the script once and executes it identically against `-a <[label=]target_a>` and `-b <[label=]target_b>`, rejecting `rc_a >= 2 || rc_b >= 2` (`exit 2`). Default `--mode verify` classifies `1 -> 0` (`VERIFIED FIX`), `0 -> 1` (`REGRESSION DETECTED`), `0 -> 0` (`CONTINUITY VERIFIED`), or `1 -> 1` (`UNRESOLVED`); `--mode report` enforces `0 -> 1` (`BASELINE PASS -> SUBJECT REPRODUCED`) and emits a ready-to-file GitHub Differential Issue Report (`exit 0`).
 
 ---
 
 ## 5. Lean 4 Formal Verification Suite ([`lean/`](../lean/))
 
-All four core invariants of `zsh-hermetic-validate` v0.2.0 are formalized and 100% kernel-verified in Lean 4 (`leanprover/lean4:v4.36.0`, zero external dependencies, zero `sorry`, `admit`, `unsafe`, `partial`, or custom `axiom` declarations):
+All four core invariants of `zsh-hermetic-validate` are formalized and 100% kernel-verified in Lean 4 (`leanprover/lean4:v4.36.0`, zero external dependencies, zero `sorry`, `admit`, `unsafe`, `partial`, or custom `axiom` declarations):
 
 | Lean 4 File | Primary Definitions & Theorems | Shell Invariant Verified (`lib/hermetic_pty.zsh` & `bin/*`) |
 | :--- | :--- | :--- |
-| [`lean/HermeticValidate/Verdict.lean`](../lean/HermeticValidate/Verdict.lean) | `RunEvidence`, `Verdict`, `DiffOutcome`, `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `closureGate_rejects_controlFail`, `closureGate_rejects_ge_two`, `verifiedFix_sound`, `regression_sound`, `diff_invalidControl_iff`, `verifiedFix_implies_valid_controls_and_flip` | Proves `REMEDIATED` (`0`) and `REPRODUCED` (`1`) both require all experimental controls (`[CTRL-1..3]`) and `[SEAL]` to hold; any broken control or seal leak dominates and forces `CONTROL_FAIL` (`2`), which is unconditionally rejected by `hv-closure-comment` and `hv-diff` |
+| [`lean/HermeticValidate/Verdict.lean`](../lean/HermeticValidate/Verdict.lean) | `RunEvidence`, `Verdict`, `DiffOutcome`, `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `closureGate_rejects_controlFail`, `closureGate_rejects_ge_two`, `issueReportGate_iff_reproduced`, `issueReportGate_implies_valid_controls_and_defect`, `diffIssueReportGate_iff_regression`, `diffIssueReportGate_implies_baseline_passes_subject_fails`, `verifiedFix_sound`, `regression_sound`, `diff_invalidControl_iff`, `verifiedFix_implies_valid_controls_and_flip` | Proves `REMEDIATED` (`0`) and `REPRODUCED` (`1`) both require all experimental controls and `[SEAL]` to hold; `hv-issue-report` emits iff `REPRODUCED` (`1`); `hv-diff --mode report` emits iff baseline passes (`0`) and subject reproduces (`1`); any broken control or seal leak forces `CONTROL_FAIL` (`2`), unconditionally rejected across all CLI gates |
 | [`lean/HermeticValidate/QueryScanner.lean`](../lean/HermeticValidate/QueryScanner.lean) | `QueryKind`, `ScanState` (19 states), `stepByte`, `feedChunk_append`, `feedChunks_flatten`, `feedSingleBytes_eq_feedChunk`, `replyStream_partition_invariant`, `utf8_high_bytes_preserve_idle`, `all_wire_forms_recognized`, `composite_torture_single_byte_exact` | Proves `_hv_scan_queries` in `hv_pty_pump_until` is a chunk-split homomorphism (`feedChunks s chunks = feedChunk s chunks.flatten`): arbitrary `zpty -r` 1-byte splits, back-to-back bursts, aborted prefixes (`\e]10;?\e[6n`), and UTF-8 `0x80..0xff` glyphs (`●`, `─`) produce exact 1-to-1 replies with zero duplicates |
 | [`lean/HermeticValidate/AnsiNormalizer.lean`](../lean/HermeticValidate/AnsiNormalizer.lean) | `NormState`, `parseCufCount_bounds`, `stepNorm_esc_cr_free`, `normalize_ground_esc_free`, `normalize_plain_preserved`, `normalize_plain_idempotent`, `normalize_append`, `cuf_and_lipgloss_strip_verified` | Proves `hv_strip_ansi` eliminates all `0x1b` (`\e`) and `0x0d` (`\r`) bytes, expands `\e[<N>C` strictly within `1..256` spaces (DoS bound), preserves plain UTF-8/ASCII text identically, and satisfies `normalizeBytes (normalizeBytes xs) = normalizeBytes xs` |
 | [`lean/HermeticValidate/TreeSeal.lean`](../lean/HermeticValidate/TreeSeal.lean) | `StatMeta`, `FsNode`, `shallow_snapshot_unsound`, `stat_only_subsecond_unsound`, `deepTreeSnapshotAt_append_inj`, `deep_snapshot_sound` | Exhibits concrete `.config/tui-client/settings.json` witness trees proving `shallowDirSnapshot` and metadata-only walks miss in-place/sub-second leaks, and proves via prefix-free Polish deserialization that `deepTreeSnapshot t1 = deepTreeSnapshot t2 <-> t1 = t2` |

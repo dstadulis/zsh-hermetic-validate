@@ -5,6 +5,24 @@ All notable changes to `zsh-hermetic-validate` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Hermetic New-Issue Reporting (`bin/hv-issue-report`, `completions/_hv-issue-report`, `bin/hv-diff --mode report`)**:
+  - `hv-issue-report` for generating copy-pasteable GitHub New Issue Reports with embedded standalone `zsh -f` reproducers, enforcing strict single-target (`rc == 1` only) and comparative (`0 -> 1` baseline-pass vs. subject-reproduced) epistemic gates with default host `$HOME` -> `~` redaction (`--redact-home` / `--no-redact-home`).
+  - `hv-diff --mode report` (alias `--report` / `--issue-report`) plus `--title`, `--repo`, `--expected`, `--actual`, `--repro-cmd`, `--baseline`/`--subject`, and `--redact-home`/`--no-redact-home`.
+- **Sourced Shell-Function Provenance & Non-PTY Seal (`lib/hermetic_pty.zsh`)**:
+  - `hv_provenance_source <script_file> <symbol_name> [version_flag]` for hashing non-executable `.zsh` plugin files and querying function versions in a clean `zsh -f` subshell; bare `PATH` lookup in `hv_provenance`.
+  - `hv_assert_seal --no-pty` option for non-interactive batch CLI reproducers while keeping strict PTY PID verification as default.
+- **Lean 4 Issue-Report Gate Proofs (`lean/HermeticValidate/Verdict.lean`, `lean/Main.lean`)**:
+  - Kernel-checked proofs of `issueReportGate_iff_reproduced`, `issueReportGate_rejects_ne_one`, `issueReportGate_implies_valid_controls_and_defect`, `diffIssueReportGate_iff_regression`, and `diffIssueReportGate_implies_baseline_passes_subject_fails` verified exhaustively across all 32 single states and 1024 A/B pairs.
+
+### Fixed
+
+- **`Makefile` `ZSH` fallback & `PREFIX`/`DESTDIR` staging**: Detect any non-runnable inherited `$ZSH` (including inaccessible Oh My Zsh directory paths in restricted sandboxes) via `"$(ZSH)" -f -c true` before overriding to `zsh`, and support standard `PREFIX` (default `$(HOME)/.local`) and `DESTDIR` staging in `make install` / `make uninstall` without altering pre-existing directory permissions.
+- **CI & Dependabot supply-chain parity**: Added `hv-issue-report` / `_hv-issue-report` and `make install` / `make uninstall` `DESTDIR` staging checks to `.github/workflows/ci.yml`, updated `actions/checkout` pins, added `bin/hv-issue-report` to `.github/ISSUE_TEMPLATE/bug_report.yml`, and configured `cooldown.default-days: 3` in `.github/dependabot.yml`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
