@@ -57,6 +57,19 @@ def evaluate (e : RunEvidence) : Verdict :=
 def closureGate (rc : Nat) : Bool :=
   rc == 0 || rc == 1
 
+/-- `hv-issue-report` single-target emission gate: a new GitHub issue report is ONLY
+    epistemically valid when the defect genuinely reproduced (`rc = 1`, `.reproduced`)
+    under passing experimental controls and hermetic `[SEAL]`. Both `.remediated` (`rc = 0`,
+    no defect observed) and `.controlFail` (`rc ≥ 2`) are rejected. -/
+def issueReportGate (rc : Nat) : Bool :=
+  rc == 1
+
+/-- `hv-diff --mode report` / comparative `hv-issue-report -a -b` emission gate:
+    requires working baseline `A` to pass (`rcA = 0`) and defective subject `B` to
+    reproduce the defect (`rcB = 1`) under valid controls and hermetic `[SEAL]`. -/
+def diffIssueReportGate (rcA rcB : Nat) : Bool :=
+  rcA == 0 && rcB == 1
+
 /-- Five-way differential A/B classification emitted by `bin/hv-diff` when comparing
     baseline binary `A` against candidate binary `B` under identical hermetic inputs. -/
 inductive DiffOutcome where
@@ -230,6 +243,58 @@ theorem verifiedFix_implies_valid_controls_and_flip (a b : RunEvidence)
   have ⟨ha, hb⟩ := (verifiedFix_sound a b).mp h
   have ⟨ma, na, ra, ta, sa⟩ := reproduced_sound a ha
   have ⟨mb, nb, rb, tb, sb⟩ := remediated_sound b hb
+  unfold controlsValid
+  simp [ma, na, ra, ta, sa, mb, nb, rb, tb, sb]
+
+/-! ## New-Issue Reporting Gate Soundness Theorems (`hv-issue-report` & `hv-diff --mode report`) -/
+
+/-- **Single-Target Issue-Report Gate Soundness**:
+    `hv-issue-report` accepts an evaluated run if and only if its verdict is `.reproduced`
+    (rejecting both `.remediated` false bug reports and `.controlFail` unverified runs). -/
+theorem issueReportGate_iff_reproduced :
+    ∀ (e : RunEvidence), issueReportGate (exitCode (evaluate e)) = true ↔ evaluate e = .reproduced := by
+  intro e
+  cases evaluate e <;> decide
+
+/-- Raw exit-code corollary: any exit status `rc ≠ 1` (including `0`, `2`, `130`, `143`)
+    is rejected by `issueReportGate`. -/
+theorem issueReportGate_rejects_ne_one (rc : Nat) (h : rc ≠ 1) :
+    issueReportGate rc = false := by
+  unfold issueReportGate
+  exact beq_false_of_ne h
+
+/-- End-to-end soundness of `hv-issue-report`: a new issue report can ONLY be emitted
+    when all experimental & hermetic `[SEAL]` controls passed AND the target test failed. -/
+theorem issueReportGate_implies_valid_controls_and_defect (e : RunEvidence)
+    (h : issueReportGate (exitCode (evaluate e)) = true) :
+    controlsValid e = true ∧ e.targetTestsPassed = false := by
+  have hrep : evaluate e = .reproduced := (issueReportGate_iff_reproduced e).mp h
+  have ⟨m, n, r, t, s⟩ := reproduced_sound e hrep
+  unfold controlsValid
+  simp [m, n, r, t, s]
+
+/-- **Comparative Issue-Report Gate Soundness (`hv-diff --mode report`)**:
+    `diffIssueReportGate` holds iff `evaluateDiff a b = .regression`
+    (baseline `A` passed under valid controls while subject `B` reproduced the defect). -/
+theorem diffIssueReportGate_iff_regression (a b : RunEvidence) :
+    diffIssueReportGate (exitCode (evaluate a)) (exitCode (evaluate b)) = true ↔
+    evaluateDiff a b = .regression := by
+  unfold diffIssueReportGate evaluateDiff
+  cases evaluate a <;> cases evaluate b <;> decide
+
+/-- End-to-end evidence projection of a comparative differential issue report:
+    baseline `A` passed controls + target test while subject `B` passed controls and
+    genuinely reproduced the defect (`targetTestsPassed = false`). -/
+theorem diffIssueReportGate_implies_baseline_passes_subject_fails (a b : RunEvidence)
+    (h : diffIssueReportGate (exitCode (evaluate a)) (exitCode (evaluate b)) = true) :
+    controlsValid a = true ∧
+    a.targetTestsPassed = true ∧
+    controlsValid b = true ∧
+    b.targetTestsPassed = false := by
+  have hreg : evaluateDiff a b = .regression := (diffIssueReportGate_iff_regression a b).mp h
+  have ⟨ha, hb⟩ := (regression_sound a b).mp hreg
+  have ⟨ma, na, ra, ta, sa⟩ := remediated_sound a ha
+  have ⟨mb, nb, rb, tb, sb⟩ := reproduced_sound b hb
   unfold controlsValid
   simp [ma, na, ra, ta, sa, mb, nb, rb, tb, sb]
 
