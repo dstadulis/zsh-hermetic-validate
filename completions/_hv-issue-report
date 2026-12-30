@@ -1,0 +1,47 @@
+#compdef hv-issue-report
+# _hv-issue-report — Zsh tab-completion specification for `hv-issue-report`.
+# SPDX-License-Identifier: MIT
+
+_hv_issue_report_target() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  compset -P '*='
+  _alternative \
+    'commands:client executable command:_command_names -e' \
+    'files:client executable or source script:_files'
+}
+
+_hv-issue-report() {
+  emulate -L zsh
+  if (( $+parameters[_comp_options] )); then
+    setopt local_options "${_comp_options[@]}" no_ksh_arrays
+  else
+    setopt local_options extended_glob no_ksh_arrays
+  fi
+
+  _arguments -s -S \
+    '(- *)'{-h,--help}'[display usage information]' \
+    '(-t --title)'{-t+,--title=}'[issue title heading]:title text:' \
+    '(-r --repo)'{-r+,--repo=}'[target repository (e.g. org/repo)]:repository:' \
+    '(-s --summary)'{-s+,--summary=}'[concise problem summary paragraph]:summary text:' \
+    '--expected=[expected behavior paragraph]:expected behavior:' \
+    '--actual=[actual defective behavior paragraph]:actual behavior:' \
+    '--repro-cmd=[original user-facing failing command]:command text:' \
+    '(-a --baseline --bin-a)'{-a+,--baseline=,--bin-a=}'[optional working baseline target (label=path)]:baseline target (label=path): _hv_issue_report_target' \
+    '(-b --subject --bin-b)'{-b+,--subject=,--bin-b=}'[optional defective subject target (label=path)]:subject target (label=path): _hv_issue_report_target' \
+    '(-o --output)'{-o+,--output=}'[write Markdown issue report to file]:output file:_files' \
+    "--record-cast=[record PTY session to asciicast v2 file (single-target)]:asciicast file:_files -g '*.cast(-.)'" \
+    '--record-cast-dir=[directory to record A/B asciicast v2 traces (comparative)]:cast output directory:_files -/' \
+    '--artifacts-dir=[directory to persist failure forensic artifacts]:artifacts directory:_files -/' \
+    '(--no-redact-home)--redact-home[redact host $HOME prefix to ~ in emitted Markdown]' \
+    '(--redact-home)--no-redact-home[disable host $HOME redaction in emitted Markdown]' \
+    "1:reproducer script:_files -g '*.zsh(-.)'" \
+    '*::reproducer script argument:_files'
+}
+
+_hv-issue-report "$@"

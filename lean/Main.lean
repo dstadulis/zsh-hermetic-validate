@@ -12,6 +12,10 @@ section KernelWitnesses
   example := @remediated_sound
   example := @reproduced_sound
   example := @closureGate_rejects_controlFail
+  example := @issueReportGate_iff_reproduced
+  example := @issueReportGate_implies_valid_controls_and_defect
+  example := @diffIssueReportGate_iff_regression
+  example := @diffIssueReportGate_implies_baseline_passes_subject_fails
   example := @verifiedFix_sound
   example := @regression_sound
   example := @diff_invalidControl_iff
@@ -44,6 +48,7 @@ private def verifyVerdictExhaustive : Bool :=
     let v := evaluate e
     let rc := exitCode v
     let gateOk := (closureGate rc) == (v != .controlFail)
+    let issueGateOk := (issueReportGate rc) == (v == .reproduced)
     let soundOk :=
       match v with
       | .remediated =>
@@ -54,12 +59,15 @@ private def verifyVerdictExhaustive : Bool :=
         (!e.targetTestsPassed) && e.sealPassed
       | .controlFail =>
         !(e.modalActiveCtrl && e.negNewlineNoExecCtrl && e.routingRestoredCtrl && e.sealPassed)
-    gateOk && soundOk
+    gateOk && issueGateOk && soundOk
   let diffOk := allRunEvidences.all fun a =>
     allRunEvidences.all fun b =>
       let d := evaluateDiff a b
+      let rcA := exitCode (evaluate a)
+      let rcB := exitCode (evaluate b)
       (d == .verifiedFix) == (evaluate a == .reproduced && evaluate b == .remediated) &&
-      (d == .invalidControl) == (evaluate a == .controlFail || evaluate b == .controlFail)
+      (d == .invalidControl) == (evaluate a == .controlFail || evaluate b == .controlFail) &&
+      (diffIssueReportGate rcA rcB) == (d == .regression)
   singleOk && diffOk && (allRunEvidences.length == 32)
 
 private def verifyQueryScannerPartitions : Bool :=
@@ -98,7 +106,7 @@ private def renderMarkdownSummary : String :=
     , ""
     , "| Module | Core Theorems | Shell Invariant Verified |"
     , "| :--- | :--- | :--- |"
-    , "| `HermeticValidate.Verdict` | `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `closureGate_rejects_controlFail`, `verifiedFix_sound` | Tri-state anti-vacuity (`0`/`1`/`2`), `hv-closure-comment` gate, `hv-diff` A/B transitions (32 states, 1024 pairs) |"
+    , "| `HermeticValidate.Verdict` | `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `closureGate_rejects_controlFail`, `issueReportGate_iff_reproduced`, `diffIssueReportGate_iff_regression`, `verifiedFix_sound` | Tri-state anti-vacuity (`0`/`1`/`2`), `hv-closure-comment` & `hv-issue-report` gates, `hv-diff` verify/report A/B transitions (32 states, 1024 pairs) |"
     , "| `HermeticValidate.QueryScanner` | `feedChunk_append`, `feedChunks_flatten`, `feedSingleBytes_eq_feedChunk`, `utf8_high_bytes_preserve_idle`, `all_wire_forms_recognized` | `hv_pty_pump_until` DSR/DA1/DA2/Kitty/OSC-10/11 chunk-split invariance & UTF-8 safety |"
     , "| `HermeticValidate.AnsiNormalizer` | `normalize_plain_idempotent`, `normalize_ground_esc_free`, `parseCufCount_bounds`, `normalize_append` | `hv_strip_ansi` ECMA-48 CSI/OSC/DCS/charset/`\\r` stripping & bounded `1..256` CUF spaces |"
     , "| `HermeticValidate.TreeSeal` | `shallow_snapshot_unsound`, `stat_only_subsecond_unsound`, `deep_snapshot_sound` | `hv_stat_snapshot` recursive metadata + SHA-256 host-tree seal vs. shallow `stat` leak |"

@@ -1,0 +1,534 @@
+#!/usr/bin/env zsh
+# SPDX-License-Identifier: MIT
+# hv-issue-report — Bundle & execute a hermetic `zsh -f` reproducer in clean-room
+# `env -i` and emit a self-contained, copy-pasteable GitHub New Issue Report.
+# Enforces the strict issue-report epistemic gate:
+#   - Single-target mode: requires `rc == 1` (REPRODUCED under valid controls & [SEAL]).
+#   - Comparative mode (`-a` + `-b`): delegates to `hv-diff --mode report`, requiring
+#     baseline `rc_a == 0` (PASS) and subject `rc_b == 1` (REPRODUCED).
+emulate -LR zsh
+setopt errexit nounset pipefail no_aliases extendedglob no_bg_nice
+
+export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+SCRIPT_DIR="${0:A:h}"
+BUNDLE_BIN="$SCRIPT_DIR/hv-bundle"
+DIFF_BIN="$SCRIPT_DIR/hv-diff"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  hv-issue-report [options] <repro_script.zsh> [-- <script_args...>]
+  hv-issue-report -a <[label=]baseline> -b <[label=]subject> [options] <repro_script.zsh> [-- <extra_args...>]
+
+Options:
+  -t, --title <text>                      Issue title heading (`# <title>`)
+  -r, --repo <owner/repo>                 Target repository reference (e.g. "org/repo")
+  -s, --summary <text>                    Concise problem summary paragraph
+      --expected <text>                   Expected behavior paragraph
+      --actual <text>                     Actual defective behavior paragraph
+      --repro-cmd <cmd>                   Original user-facing failing command
+  -a, --baseline, --bin-a <[label=]path>  Optional working baseline target (enables comparative report mode)
+  -b, --subject, --bin-b <[label=]path>   Optional defective subject target (required with -a)
+  -o, --output <file>                     Write Markdown issue report to <file> instead of stdout
+      --record-cast <file>                Record PTY session to asciicast v2 (.cast) file (single-target mode)
+      --record-cast-dir <dir>             Write `a-<label>.cast` and `b-<label>.cast` into <dir> (comparative mode)
+      --artifacts-dir <dir>               Directory to preserve forensic logs on CONTROL_FAIL
+      --redact-home                       Redact host $HOME prefix to `~` in emitted Markdown (default: enabled)
+      --no-redact-home                    Disable host $HOME redaction in emitted Markdown
+  -h, --help                              Show this help text
+
+Exit codes:
+  0  Defect reproduced under valid controls & [SEAL] (rc=1, or 0->1 in comparative mode); issue report emitted.
+  1  Defect did not reproduce (rc=0, or baseline failed in comparative mode); false issue report refused.
+  2  Invalid usage, bundling error, or experimental control / [SEAL] failure (rc >= 2).
+EOF
+}
+
+resolve_zsh_bin() {
+  local cand
+  for cand in "${ZSH_BIN:-}" "${ZSH:-}"; do
+    [[ -n "$cand" ]] || continue
+    if [[ "$cand" == */* ]]; then
+      [[ -f "$cand" && -x "$cand" ]] && { print -r -- "$cand"; return 0; }
+    elif whence -p "$cand" >/dev/null 2>&1; then
+      whence -p "$cand"
+      return 0
+    fi
+  done
+  whence -p zsh 2>/dev/null || print -r -- zsh
+}
+
+sha256_file() {
+  local target="$1" out=""
+  if whence -p shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 -- "$target")"
+  elif whence -p sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum -- "$target")"
+  else
+    print -u2 -r -- "ERROR: neither shasum nor sha256sum found on PATH"
+    exit 2
+  fi
+  print -r -- "${out%% *}"
+}
+
+REPORT_TITLE=""
+TARGET_REPO=""
+SUMMARY_TEXT=""
+EXPECTED_TEXT=""
+ACTUAL_TEXT=""
+REPRO_CMD=""
+BIN_A_SPEC=""
+BIN_B_SPEC=""
+OUTPUT_FILE=""
+RECORD_CAST="${HV_RECORD_CAST:-}"
+RECORD_CAST_DIR=""
+ARTIFACTS_DIR="${HV_ARTIFACTS_DIR:-}"
+REDACT_HOME=1
+SCRIPT_PATH=""
+typeset -a SCRIPT_ARGS=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -t|--title)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      REPORT_TITLE="$2"
+      shift 2
+      ;;
+    --title=*)
+      REPORT_TITLE="${1#*=}"
+      shift
+      ;;
+    -r|--repo)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      TARGET_REPO="$2"
+      shift 2
+      ;;
+    --repo=*)
+      TARGET_REPO="${1#*=}"
+      shift
+      ;;
+    -s|--summary)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      SUMMARY_TEXT="$2"
+      shift 2
+      ;;
+    --summary=*)
+      SUMMARY_TEXT="${1#*=}"
+      shift
+      ;;
+    --expected)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      EXPECTED_TEXT="$2"
+      shift 2
+      ;;
+    --expected=*)
+      EXPECTED_TEXT="${1#*=}"
+      shift
+      ;;
+    --actual)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      ACTUAL_TEXT="$2"
+      shift 2
+      ;;
+    --actual=*)
+      ACTUAL_TEXT="${1#*=}"
+      shift
+      ;;
+    --repro-cmd)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      REPRO_CMD="$2"
+      shift 2
+      ;;
+    --repro-cmd=*)
+      REPRO_CMD="${1#*=}"
+      shift
+      ;;
+    -a|--baseline|--bin-a)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      BIN_A_SPEC="$2"
+      shift 2
+      ;;
+    --baseline=*|--bin-a=*)
+      BIN_A_SPEC="${1#*=}"
+      shift
+      ;;
+    -b|--subject|--bin-b)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      BIN_B_SPEC="$2"
+      shift 2
+      ;;
+    --subject=*|--bin-b=*)
+      BIN_B_SPEC="${1#*=}"
+      shift
+      ;;
+    -o|--output)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      OUTPUT_FILE="$2"
+      shift 2
+      ;;
+    --output=*)
+      OUTPUT_FILE="${1#*=}"
+      shift
+      ;;
+    --record-cast)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      RECORD_CAST="$2"
+      shift 2
+      ;;
+    --record-cast=*)
+      RECORD_CAST="${1#*=}"
+      shift
+      ;;
+    --record-cast-dir)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      RECORD_CAST_DIR="$2"
+      shift 2
+      ;;
+    --record-cast-dir=*)
+      RECORD_CAST_DIR="${1#*=}"
+      shift
+      ;;
+    --artifacts-dir)
+      (( $# >= 2 )) || { print -u2 -r -- "ERROR: $1 requires an argument"; exit 2; }
+      ARTIFACTS_DIR="$2"
+      shift 2
+      ;;
+    --artifacts-dir=*)
+      ARTIFACTS_DIR="${1#*=}"
+      shift
+      ;;
+    --redact-home)
+      REDACT_HOME=1
+      shift
+      ;;
+    --no-redact-home)
+      REDACT_HOME=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      SCRIPT_ARGS+=( "$@" )
+      break
+      ;;
+    -*)
+      print -u2 -r -- "ERROR: unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "$SCRIPT_PATH" ]]; then
+        SCRIPT_PATH="$1"
+        shift
+      else
+        SCRIPT_ARGS+=( "$1" )
+        shift
+      fi
+      ;;
+  esac
+done
+
+[[ -n "$SCRIPT_PATH" ]] || { usage >&2; exit 2; }
+[[ -f "$SCRIPT_PATH" ]] || { print -u2 -r -- "ERROR: reproducer script not found: $SCRIPT_PATH"; exit 2; }
+[[ -f "$BUNDLE_BIN" ]] || { print -u2 -r -- "ERROR: hv-bundle not found: $BUNDLE_BIN"; exit 2; }
+
+if [[ ( -n "$BIN_A_SPEC" && -z "$BIN_B_SPEC" ) || ( -z "$BIN_A_SPEC" && -n "$BIN_B_SPEC" ) ]]; then
+  print -u2 -r -- "ERROR: comparative issue-report mode requires both -a/--baseline and -b/--subject"
+  usage >&2
+  exit 2
+fi
+
+RESOLVED_ZSH="$(resolve_zsh_bin)"
+
+# Comparative baseline-vs-subject mode delegates to `hv-diff --mode report`.
+if [[ -n "$BIN_A_SPEC" && -n "$BIN_B_SPEC" ]]; then
+  [[ -f "$DIFF_BIN" ]] || { print -u2 -r -- "ERROR: hv-diff not found: $DIFF_BIN"; exit 2; }
+  if [[ -n "$RECORD_CAST" ]]; then
+    print -u2 -r -- "ERROR: use --record-cast-dir (not --record-cast) with -a/-b comparative mode"
+    exit 2
+  fi
+  typeset -a DIFF_ARGS=( --mode report -a "$BIN_A_SPEC" -b "$BIN_B_SPEC" )
+  [[ -n "$REPORT_TITLE" ]] && DIFF_ARGS+=( --title "$REPORT_TITLE" )
+  [[ -n "$TARGET_REPO" ]] && DIFF_ARGS+=( --repo "$TARGET_REPO" )
+  [[ -n "$SUMMARY_TEXT" ]] && DIFF_ARGS+=( --summary "$SUMMARY_TEXT" )
+  [[ -n "$EXPECTED_TEXT" ]] && DIFF_ARGS+=( --expected "$EXPECTED_TEXT" )
+  [[ -n "$ACTUAL_TEXT" ]] && DIFF_ARGS+=( --actual "$ACTUAL_TEXT" )
+  [[ -n "$REPRO_CMD" ]] && DIFF_ARGS+=( --repro-cmd "$REPRO_CMD" )
+  [[ -n "$OUTPUT_FILE" ]] && DIFF_ARGS+=( --output "$OUTPUT_FILE" )
+  [[ -n "$RECORD_CAST_DIR" ]] && DIFF_ARGS+=( --record-cast-dir "$RECORD_CAST_DIR" )
+  if (( REDACT_HOME )); then
+    DIFF_ARGS+=( --redact-home )
+  else
+    DIFF_ARGS+=( --no-redact-home )
+  fi
+  DIFF_ARGS+=( "$SCRIPT_PATH" )
+  if (( ${#SCRIPT_ARGS[@]} > 0 )); then
+    DIFF_ARGS+=( -- "${SCRIPT_ARGS[@]}" )
+  fi
+  if [[ -n "$ARTIFACTS_DIR" ]]; then
+    HV_ARTIFACTS_DIR="$ARTIFACTS_DIR" exec "$RESOLVED_ZSH" -f "$DIFF_BIN" "${DIFF_ARGS[@]}"
+  else
+    exec "$RESOLVED_ZSH" -f "$DIFF_BIN" "${DIFF_ARGS[@]}"
+  fi
+fi
+
+if [[ -n "$RECORD_CAST_DIR" ]]; then
+  print -u2 -r -- "ERROR: --record-cast-dir is only valid with -a/-b comparative mode (use --record-cast for single-target)"
+  exit 2
+fi
+
+SCRIPT_REAL="${SCRIPT_PATH:A}"
+RAW_NAME="${SCRIPT_REAL:t}"
+if [[ "$RAW_NAME" == *.src.zsh ]]; then
+  SCRIPT_NAME="${RAW_NAME%.src.zsh}.zsh"
+else
+  SCRIPT_NAME="$RAW_NAME"
+fi
+
+WORK_TMP="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/hv-report.XXXXXXXXXX")"
+chmod 700 "$WORK_TMP"
+trap 'rm -rf -- "$WORK_TMP"' EXIT INT TERM
+
+BUNDLED_SCRIPT="$WORK_TMP/$SCRIPT_NAME"
+TMP_OUT="$(umask 077 && mktemp "$WORK_TMP/trace.XXXXXXXXXX")"
+chmod 600 "$TMP_OUT"
+
+"$RESOLVED_ZSH" -f "$BUNDLE_BIN" -o "$BUNDLED_SCRIPT" "$SCRIPT_REAL"
+
+[[ -f "$BUNDLED_SCRIPT" && ! -L "$BUNDLED_SCRIPT" ]] || { print -u2 -r -- "ERROR: bundled script missing or symlink: $BUNDLED_SCRIPT"; exit 2; }
+SCRIPT_SHA="$(sha256_file "$BUNDLED_SCRIPT")"
+SCRIPT_BODY="$(<"$BUNDLED_SCRIPT")"
+
+PRESERVED_HOME="${HV_PRESERVED_ORIG_HOME:-${HOME:-}}"
+typeset -a CHILD_ENV=(
+  "PATH=$PATH"
+  "HV_PRESERVED_ORIG_HOME=$PRESERVED_HOME"
+)
+if [[ -n "$RECORD_CAST" ]]; then
+  mkdir -p -- "${RECORD_CAST:A:h}"
+  CHILD_ENV+=( "HV_RECORD_CAST=${RECORD_CAST:A}" )
+fi
+if [[ -n "$ARTIFACTS_DIR" ]]; then
+  CHILD_ENV+=( "HV_ARTIFACTS_DIR=${ARTIFACTS_DIR:A}" )
+fi
+[[ -n "${HV_KEEP_ON_FAIL:-}" ]] && CHILD_ENV+=( "HV_KEEP_ON_FAIL=$HV_KEEP_ON_FAIL" )
+[[ -n "${HV_EXTRA_SCRUB_GLOB:-}" ]] && CHILD_ENV+=( "HV_EXTRA_SCRUB_GLOB=$HV_EXTRA_SCRUB_GLOB" )
+
+RC=0
+[[ -f "$TMP_OUT" && ! -L "$TMP_OUT" ]] || { print -u2 -r -- "ERROR: unsafe trace output path: $TMP_OUT"; exit 2; }
+env -i "${CHILD_ENV[@]}" "$RESOLVED_ZSH" -f "$BUNDLED_SCRIPT" "${SCRIPT_ARGS[@]}" >"$TMP_OUT" 2>&1 || RC=$?
+[[ -f "$TMP_OUT" && ! -L "$TMP_OUT" ]] || { print -u2 -r -- "ERROR: trace output missing or symlink: $TMP_OUT"; exit 2; }
+TRACE_TEXT="$(<"$TMP_OUT")"
+
+if (( RC >= 2 )); then
+  print -u2 -r -- "ERROR: reproducer exited with control failure (rc=$RC); refusing to emit an unverified issue report."
+  print -u2 -r -- "$TRACE_TEXT"
+  exit 2
+fi
+
+if (( RC == 0 )); then
+  print -u2 -r -- "ERROR: reproducer exited 0 (REMEDIATED — defect did not reproduce); refusing to emit a false issue report."
+  print -u2 -r -- "$TRACE_TEXT"
+  exit 1
+fi
+
+redact_home() {
+  local text="$1"
+  (( REDACT_HOME )) || { print -r -- "$text"; return 0; }
+  local h_raw="${PRESERVED_HOME%/}"
+  local h_real="" pat=""
+  [[ -n "$h_raw" && -e "$h_raw" ]] && h_real="${h_raw:A}"
+  h_real="${h_real%/}"
+  if [[ -n "$h_real" && "$h_real" != "/" ]]; then
+    pat="${h_real}/"
+    text="${text//"${pat}"/~/}"
+    [[ "$text" == "$h_real" ]] && text="~"
+  fi
+  if [[ -n "$h_raw" && "$h_raw" != "/" && "$h_raw" != "$h_real" ]]; then
+    pat="${h_raw}/"
+    text="${text//"${pat}"/~/}"
+    [[ "$text" == "$h_raw" ]] && text="~"
+  fi
+  print -r -- "$text"
+}
+
+format_shell_arg() {
+  local arg="$1"
+  if [[ "$arg" == \~/* ]]; then
+    local tail="${arg#\~/}"
+    if [[ "$tail" == [A-Za-z0-9._/@:+-]## ]]; then
+      print -r -- "~/$tail"
+    else
+      print -r -- "~/${(q)tail}"
+    fi
+  elif [[ "$arg" == [A-Za-z0-9._/@:+-]## ]]; then
+    print -r -- "$arg"
+  else
+    print -r -- "${(q)arg}"
+  fi
+}
+
+extract_field() {
+  local key="$1" line val
+  for line in ${(f)TRACE_TEXT}; do
+    if [[ "$line" == "${key}"[[:space:]]#:[[:space:]]#* ]]; then
+      val="${line#*:}"
+      val="${val##[[:space:]]#}"
+      print -r -- "${val%%[[:space:]]#}"
+      return 0
+    fi
+  done
+  print -r -- "n/a"
+}
+
+summarize_controls() {
+  local text="$1" line
+  integer ctrl_pass=0 ctrl_total=0 seal_pass=0
+  for line in ${(f)text}; do
+    if [[ "$line" == \[CTRL-[^\]]#\]* ]]; then
+      (( ctrl_total += 1 ))
+      [[ "$line" == *:[[:space:]]#PASS* ]] && (( ctrl_pass += 1 ))
+    elif [[ "$line" == \[SEAL\]*:[[:space:]]#PASS* ]]; then
+      seal_pass=1
+    fi
+  done
+  if (( ctrl_total > 0 && seal_pass )); then
+    print -r -- "${ctrl_pass}/${ctrl_total} PASS + SEAL"
+  elif (( ctrl_total > 0 )); then
+    print -r -- "${ctrl_pass}/${ctrl_total} PASS"
+  elif (( seal_pass )); then
+    print -r -- "SEAL PASS"
+  else
+    print -r -- "PASS"
+  fi
+}
+
+CLIENT_VER="$(extract_field "client_version")"
+OS_ARCH="$(extract_field "os_arch")"
+ZSH_RAW="$(extract_field "zsh_version")"
+ZSH_SHORT="${ZSH_RAW%% \(*}"
+CLIENT_SHA="$(extract_field "client_sha256")"
+ENTRY_SHA="$(extract_field "entrypoint_sha256")"
+CLIENT_ENTRY_RAW="$(extract_field "client_entrypoint")"
+CLIENT_ENTRY_DISP="$(redact_home "${CLIENT_ENTRY_RAW%% ->*}")"
+CLIENT_SYMBOL="$(extract_field "client_symbol")"
+CTRL_SUMMARY="$(summarize_controls "$TRACE_TEXT")"
+
+if [[ -n "$CLIENT_SHA" && "$CLIENT_SHA" != "n/a" ]]; then
+  BIN_SHA="$CLIENT_SHA"
+elif [[ -n "$ENTRY_SHA" && "$ENTRY_SHA" != "n/a" ]]; then
+  BIN_SHA="$ENTRY_SHA"
+else
+  BIN_SHA="n/a"
+fi
+BIN_SHA_SHORT="${BIN_SHA[1,16]}"
+
+TRACE_DISP="$(redact_home "$TRACE_TEXT")"
+SUMMARY_DISP="$(redact_home "$SUMMARY_TEXT")"
+EXPECTED_DISP="$(redact_home "$EXPECTED_TEXT")"
+ACTUAL_DISP="$(redact_home "$ACTUAL_TEXT")"
+REPRO_CMD_DISP="$(redact_home "$REPRO_CMD")"
+
+ARGS_RENDER=""
+if (( ${#SCRIPT_ARGS[@]} > 0 )); then
+  _sa=""
+  for _sa in "${SCRIPT_ARGS[@]}"; do
+    ARGS_RENDER+=" $(format_shell_arg "$(redact_home "$_sa")")"
+  done
+fi
+
+HEADLINE="**Hermetic Issue Report (\`DEFECT REPRODUCED\`)** in \`${CLIENT_VER}\` (\`${OS_ARCH}\`, SHA-256 \`${BIN_SHA_SHORT}\`, \`${ZSH_SHORT}\`, controls \`${CTRL_SUMMARY}\`, reproducer SHA-256 \`${SCRIPT_SHA[1,16]}\`)"
+if [[ -n "$TARGET_REPO" ]]; then
+  HEADLINE+=" — \`${TARGET_REPO}\`."
+else
+  HEADLINE+="."
+fi
+
+emit_markdown() {
+  if [[ -n "$REPORT_TITLE" ]]; then
+    print -r -- "# ${REPORT_TITLE}"
+    print -r -- ""
+  fi
+  print -r -- "$HEADLINE"
+  print -r -- ""
+  if [[ -n "$SUMMARY_DISP" ]]; then
+    print -r -- "$SUMMARY_DISP"
+    print -r -- ""
+  fi
+  if [[ -n "$REPRO_CMD_DISP" ]]; then
+    print -r -- "### Failing Command"
+    print -r -- ""
+    print -r -- '```sh'
+    print -r -- "$REPRO_CMD_DISP"
+    print -r -- '```'
+    print -r -- ""
+  fi
+  if [[ -n "$EXPECTED_DISP" ]]; then
+    print -r -- "### Expected Behavior"
+    print -r -- ""
+    print -r -- "$EXPECTED_DISP"
+    print -r -- ""
+  fi
+  if [[ -n "$ACTUAL_DISP" ]]; then
+    print -r -- "### Actual Behavior"
+    print -r -- ""
+    print -r -- "$ACTUAL_DISP"
+    print -r -- ""
+  fi
+  print -r -- "### Environment & Provenance"
+  print -r -- ""
+  print -r -- "| Field | Value |"
+  print -r -- "| :--- | :--- |"
+  [[ -n "$TARGET_REPO" ]] && print -r -- "| Target Repository | \`${TARGET_REPO}\` |"
+  print -r -- "| Entrypoint | \`${CLIENT_ENTRY_DISP}\` |"
+  [[ -n "$CLIENT_SYMBOL" && "$CLIENT_SYMBOL" != "n/a" ]] && print -r -- "| Symbol | \`${CLIENT_SYMBOL}\` |"
+  print -r -- "| Version | \`${CLIENT_VER}\` |"
+  print -r -- "| Target SHA-256 | \`${BIN_SHA}\` |"
+  print -r -- "| OS / Arch | \`${OS_ARCH}\` |"
+  print -r -- "| Zsh | \`${ZSH_SHORT}\` |"
+  print -r -- "| Controls | \`${CTRL_SUMMARY}\` |"
+  print -r -- "| Reproducer Exit | \`${RC}\` (\`REPRODUCED\`) |"
+  print -r -- "| Reproducer SHA-256 | \`${SCRIPT_SHA}\` |"
+  print -r -- ""
+  print -r -- "### How to Replicate Hermetically"
+  print -r -- ""
+  print -r -- "Save the standalone script from the collapsible section below as \`${SCRIPT_NAME}\` and execute it in a clean-room \`env -i zsh -f\` environment (zero external harness dependencies, zero host \`\$HOME\` mutations; expected exit code \`1\` while defect persists, \`0\` once fixed):"
+  print -r -- ""
+  print -r -- '```sh'
+  print -r -- "env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME}${ARGS_RENDER}"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Captured Hermetic Trace (<code>env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME}</code> · exit <code>${RC}</code> · <code>REPRODUCED</code>)</summary>"
+  print -r -- ""
+  print -r -- '```text'
+  print -r -- "$TRACE_DISP"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+  print -r -- ""
+  print -r -- "<details>"
+  print -r -- "<summary>Hermetic standalone <code>zsh -f</code> reproducer script (<code>env -i PATH=\"\$PATH\" zsh -f ${SCRIPT_NAME}</code> · SHA-256 <code>${SCRIPT_SHA}</code>)</summary>"
+  print -r -- ""
+  print -r -- '```zsh'
+  print -r -- "$SCRIPT_BODY"
+  print -r -- '```'
+  print -r -- ""
+  print -r -- "</details>"
+}
+
+if [[ -n "$OUTPUT_FILE" ]]; then
+  [[ ! -L "$OUTPUT_FILE" ]] || { print -u2 -r -- "ERROR: refusing to overwrite symlink output path: $OUTPUT_FILE"; exit 2; }
+  mkdir -p -- "${OUTPUT_FILE:h}"
+  TMP_MD="$(umask 077 && mktemp "${OUTPUT_FILE:h}/.hv-report-md.XXXXXXXXXX")"
+  [[ -f "$TMP_MD" && ! -L "$TMP_MD" ]] || { print -u2 -r -- "ERROR: unsafe staging file: $TMP_MD"; exit 2; }
+  emit_markdown > "$TMP_MD"
+  chmod 644 "$TMP_MD"
+  mv -f -- "$TMP_MD" "$OUTPUT_FILE"
+else
+  emit_markdown
+fi

@@ -12,6 +12,7 @@ LIB_PATH="$REPO_ROOT/lib/hermetic_pty.zsh"
 BUNDLE_BIN="$REPO_ROOT/bin/hv-bundle"
 COMMENT_BIN="$REPO_ROOT/bin/hv-closure-comment"
 DIFF_BIN="$REPO_ROOT/bin/hv-diff"
+REPORT_BIN="$REPO_ROOT/bin/hv-issue-report"
 INSTALL_BIN="$REPO_ROOT/install.sh"
 UNINSTALL_BIN="$REPO_ROOT/uninstall.sh"
 PLUGIN_FILE="$REPO_ROOT/zsh-hermetic-validate.plugin.zsh"
@@ -755,10 +756,10 @@ env -i PATH="$PATH" "$REAL_ZSH" -f "$INSTALL_BIN" --dry-run --prefix "$PREFIX_DI
 
 env -i PATH="$PATH" "$REAL_ZSH" -f "$INSTALL_BIN" --prefix "$PREFIX_DIR" >/dev/null
 env -i PATH="$PATH" "$REAL_ZSH" -f "$INSTALL_BIN" --prefix "$PREFIX_DIR" >/dev/null
-for _b in hv-bundle hv-closure-comment hv-diff; do
+for _b in hv-bundle hv-closure-comment hv-diff hv-issue-report; do
   [[ -L "$PREFIX_DIR/bin/$_b" && -x "$PREFIX_DIR/bin/$_b" ]] || { print -u2 -r -- "FAIL: missing installed binary symlink $_b"; exit 1; }
 done
-for _c in _hv-bundle _hv-closure-comment _hv-diff; do
+for _c in _hv-bundle _hv-closure-comment _hv-diff _hv-issue-report; do
   [[ -L "$PREFIX_DIR/share/zsh/site-functions/$_c" ]] || { print -u2 -r -- "FAIL: missing installed completion symlink $_c"; exit 1; }
 done
 
@@ -772,9 +773,10 @@ PLUGIN_CHECK="$(env -i PATH="$PATH" "$REAL_ZSH" -f -c '
   print -r -- "LIB=$HV_LIB_PATH"
   print -r -- "BUNDLE=$(whence -p hv-bundle)"
   print -r -- "DIFF=$(whence -p hv-diff)"
-  print -r -- "FUNCS=${+functions[_hv-bundle]}:${+functions[_hv-closure-comment]}:${+functions[_hv-diff]}:${+functions[zsh_hermetic_validate_plugin_unload]}"
+  print -r -- "REPORT=$(whence -p hv-issue-report)"
+  print -r -- "FUNCS=${+functions[_hv-bundle]}:${+functions[_hv-closure-comment]}:${+functions[_hv-diff]}:${+functions[_hv-issue-report]}:${+functions[zsh_hermetic_validate_plugin_unload]}"
 ' _ "$PLUGIN_FILE")"
-assert_match "$PLUGIN_CHECK" "*ROOT=$REPO_ROOT*LIB=$REPO_ROOT/lib/hermetic_pty.zsh*BUNDLE=$REPO_ROOT/bin/hv-bundle*DIFF=$REPO_ROOT/bin/hv-diff*FUNCS=1:1:1:1*" "plugin exports HV_ROOT_DIR/HV_LIB_PATH, PATH, autoloaded completions, and unload function"
+assert_match "$PLUGIN_CHECK" "*ROOT=$REPO_ROOT*LIB=$REPO_ROOT/lib/hermetic_pty.zsh*BUNDLE=$REPO_ROOT/bin/hv-bundle*DIFF=$REPO_ROOT/bin/hv-diff*REPORT=$REPO_ROOT/bin/hv-issue-report*FUNCS=1:1:1:1:1*" "plugin exports HV_ROOT_DIR/HV_LIB_PATH, PATH, autoloaded completions, and unload function"
 
 record_pass "cli_toolchain_bundle_closure_diff_installer_and_plugin"
 
@@ -875,6 +877,238 @@ env -i ZSH="$REAL_ZSH" PATH="" "$REAL_ZSH" -f "$UNINSTALL_BIN" --no-omz --prefix
 [[ -L "$PRIV_PREFIX/bin/hv-diff" ]] || { print -u2 -r -- "FAIL: uninstall.sh deleted foreign symlink"; exit 1; }
 [[ -f "$PRIV_PREFIX/bin/custom-user-tool" ]] || { print -u2 -r -- "FAIL: uninstall.sh deleted user file"; exit 1; }
 
+# 9e: Hermetic `make install` / `make uninstall` with DESTDIR + PREFIX staging & 0700 dir preservation
+if whence -p make >/dev/null 2>&1; then
+  MAKE_STAGE="$SUITE_REAL/make_destdir"
+  MAKE_PRIV="$SUITE_REAL/make_priv_700"
+  mkdir -p "$MAKE_STAGE" "$MAKE_PRIV"
+  chmod 700 "$MAKE_PRIV"
+
+  env -i PATH="$PATH" make -C "$REPO_ROOT" install DESTDIR="$MAKE_STAGE" PREFIX="/usr/local" >/dev/null
+  for _b in hv-bundle hv-closure-comment hv-diff hv-issue-report; do
+    [[ -f "$MAKE_STAGE/usr/local/bin/$_b" && ! -L "$MAKE_STAGE/usr/local/bin/$_b" && -x "$MAKE_STAGE/usr/local/bin/$_b" ]] || { print -u2 -r -- "FAIL: make install missing executable $_b"; exit 1; }
+  done
+  [[ -f "$MAKE_STAGE/usr/local/lib/hermetic_pty.zsh" && ! -L "$MAKE_STAGE/usr/local/lib/hermetic_pty.zsh" ]] || { print -u2 -r -- "FAIL: make install missing lib/hermetic_pty.zsh"; exit 1; }
+  for _c in _hv-bundle _hv-closure-comment _hv-diff _hv-issue-report; do
+    [[ -f "$MAKE_STAGE/usr/local/share/zsh/site-functions/$_c" && ! -L "$MAKE_STAGE/usr/local/share/zsh/site-functions/$_c" ]] || { print -u2 -r -- "FAIL: make install missing completion $_c"; exit 1; }
+  done
+  # Verify staged `hv-bundle` resolves its installed sibling `lib/hermetic_pty.zsh` standalone
+  STAGED_OUT="$SUITE_REAL/staged_bundled.zsh"
+  env -i PATH="$PATH" "$REAL_ZSH" -f "$MAKE_STAGE/usr/local/bin/hv-bundle" -o "$STAGED_OUT" "$AB_SRC"
+  [[ -s "$STAGED_OUT" && -x "$STAGED_OUT" ]] || { print -u2 -r -- "FAIL: staged hv-bundle failed to bundle standalone"; exit 1; }
+
+  print -r -- "KEEP_ME" > "$MAKE_STAGE/usr/local/bin/sibling-user-bin"
+  env -i PATH="$PATH" make -C "$REPO_ROOT" uninstall DESTDIR="$MAKE_STAGE" PREFIX="/usr/local" >/dev/null
+  [[ ! -e "$MAKE_STAGE/usr/local/bin/hv-bundle" && ! -e "$MAKE_STAGE/usr/local/bin/hv-issue-report" && ! -e "$MAKE_STAGE/usr/local/lib/hermetic_pty.zsh" && ! -e "$MAKE_STAGE/usr/local/share/zsh/site-functions/_hv-issue-report" ]] || { print -u2 -r -- "FAIL: make uninstall left installed files behind"; exit 1; }
+  [[ -f "$MAKE_STAGE/usr/local/bin/sibling-user-bin" ]] || { print -u2 -r -- "FAIL: make uninstall removed unrelated sibling file"; exit 1; }
+
+  env -i PATH="$PATH" make -C "$REPO_ROOT" install PREFIX="$MAKE_PRIV" >/dev/null
+  if stat -f '%Lp' "$MAKE_PRIV" >/dev/null 2>&1; then
+    make_priv_perms="$(stat -f '%Lp' "$MAKE_PRIV")"
+  else
+    make_priv_perms="$(stat -c '%a' "$MAKE_PRIV")"
+  fi
+  assert_eq "$make_priv_perms" "700" "make install preserves 0700 permissions on pre-existing PREFIX directory"
+  env -i PATH="$PATH" make -C "$REPO_ROOT" uninstall PREFIX="$MAKE_PRIV" >/dev/null
+  MAKE_LEFTOVERS=( "$MAKE_PRIV"/**/*(DN) )
+  assert_eq "${#MAKE_LEFTOVERS[@]}" "0" "make uninstall cleans installed tree without leaving empty dirs"
+fi
+
 record_pass "zsh_security_hardening_strict_options_empty_path_plugin_standard_and_symlink_safety"
+
+# --- Test 10: Hermetic new-issue reporting (`hv-issue-report`, `hv-diff --mode report`, `hv_provenance_source`, `hv_assert_seal --no-pty`) ---
+# Create a non-executable sourced Zsh plugin function (mode 0644) and a passing baseline binary inside fake_host.
+mkdir -p "$SUITE_REAL/fake_host/plugins"
+MOCK_PLUGIN_BUGGY="$SUITE_REAL/fake_host/plugins/mock-fn.zsh"
+cat > "$MOCK_PLUGIN_BUGGY" <<'EOF'
+# Non-executable Zsh shell function plugin (mode 0644)
+mock_fn() {
+  emulate -L zsh
+  if [[ "${1:-}" == "--version" ]]; then
+    print -r -- "mock-fn 1.0.0"
+    return 0
+  fi
+  if [[ "${1:-}" == "clean" ]]; then
+    print -r -- "CLEAN_OK"
+    return 0
+  fi
+  print -u2 -r -- "mock_fn: error: zeroPaddedFilemode failure"
+  return 1
+}
+EOF
+chmod 644 "$MOCK_PLUGIN_BUGGY"
+
+MOCK_BASELINE_BIN="$SUITE_REAL/fake_host/plugins/mock-baseline"
+cat > "$MOCK_BASELINE_BIN" <<'EOF'
+#!/usr/bin/env zsh
+emulate -LR zsh
+if [[ "${1:-}" == "--version" ]]; then
+  print -r -- "mock-baseline 2.0.0"
+  exit 0
+fi
+print -r -- "OK:$1"
+exit 0
+EOF
+chmod 755 "$MOCK_BASELINE_BIN"
+
+REPRO_SRC="$SUITE_REAL/repro_plugin_defect.src.zsh"
+cat > "$REPRO_SRC" <<EOF
+#!/usr/bin/env zsh
+emulate -LR zsh
+setopt errexit nounset pipefail no_aliases extendedglob no_bg_nice
+source "$LIB_PATH"
+
+TARGET="\${1:-}"
+ORIG_HOST_HOME="\${HV_PRESERVED_ORIG_HOME:-\${HOME:-}}"
+if [[ -n "\$ORIG_HOST_HOME" ]]; then
+  hv_init_session "hv-repro" "\$ORIG_HOST_HOME/.gemini"
+else
+  hv_init_session "hv-repro"
+fi
+
+if [[ "\$TARGET" == *.zsh ]]; then
+  hv_provenance_source "\$TARGET" "mock_fn" "--version"
+  print -r -- ""
+  print -r -- "=== EXECUTION TRACE ==="
+  source -- "\$HV_CLIENT_ENTRY"
+  out_ctrl="\$(mock_fn clean 2>&1)" || hv_fail_ctrl "clean control failed"
+  [[ "\$out_ctrl" == "CLEAN_OK" ]] || hv_fail_ctrl "unexpected clean output: \$out_ctrl"
+  hv_log_ctrl "1" "clean_control" "PASS" "mock_fn clean succeeded"
+  rc_t=0
+  out_t="\$(mock_fn legacy 2>&1)" || rc_t=\$?
+  if (( rc_t != 0 )); then
+    hv_log_test "1" "legacy_case" "FAIL" "exit=\$rc_t | \$out_t"
+    hv_assert_seal --no-pty
+    hv_verdict_reproduced "mock_fn failed on legacy fixture: \$out_t"
+  fi
+  hv_log_test "1" "legacy_case" "PASS" "\$out_t"
+  hv_assert_seal --no-pty
+  hv_verdict_remediated "mock_fn handled legacy fixture"
+else
+  hv_provenance "\$TARGET" "--version"
+  print -r -- ""
+  print -r -- "=== EXECUTION TRACE ==="
+  out_ctrl="\$("\$HV_CLIENT_CMD" clean 2>&1)" || hv_fail_ctrl "baseline clean control failed"
+  [[ "\$out_ctrl" == "OK:clean" ]] || hv_fail_ctrl "unexpected baseline clean output: \$out_ctrl"
+  hv_log_ctrl "1" "clean_control" "PASS" "baseline clean succeeded"
+  out_t="\$("\$HV_CLIENT_CMD" legacy 2>&1)" || {
+    hv_log_test "1" "legacy_case" "FAIL" "\$out_t"
+    hv_assert_seal --no-pty
+    hv_verdict_reproduced "baseline failed on legacy fixture"
+  }
+  hv_log_test "1" "legacy_case" "PASS" "\$out_t"
+  hv_assert_seal --no-pty
+  hv_verdict_remediated "baseline handled legacy fixture"
+fi
+EOF
+chmod +x "$REPRO_SRC"
+
+# 10a: Verify default hv_assert_seal STILL fails without PTY PID, while --no-pty passes
+RC_NOPTY_STRICT=0
+env -i PATH="$PATH" "$REAL_ZSH" -f -c '
+  source "$1"
+  hv_init_session "hv-strict-seal" "$2"
+  hv_assert_seal
+' _ "$LIB_PATH" "$SUITE_REAL/fake_host/.gemini" >/dev/null 2>&1 || RC_NOPTY_STRICT=$?
+assert_eq "$RC_NOPTY_STRICT" "2" "default hv_assert_seal still enforces observed PTY client PID"
+
+# 10b: Single-target hv-issue-report (rc=1 -> exit 0 + Markdown + $HOME redaction + standalone extraction)
+ISSUE_MD="$SUITE_REAL/new_issue_report.md"
+env -i PATH="$PATH" HOME="$SUITE_REAL/fake_host" "$REAL_ZSH" -f "$REPORT_BIN" \
+  --title "mock_fn fails on legacy fixture" \
+  --repo "example/mock-plugin" \
+  --summary "Sourced shell function fails on legacy input." \
+  --repro-cmd "mock_fn legacy" \
+  --expected "mock_fn legacy succeeds." \
+  --actual "mock_fn exits 1 with zeroPaddedFilemode error." \
+  --output "$ISSUE_MD" \
+  "$REPRO_SRC" -- "$MOCK_PLUGIN_BUGGY"
+
+ISSUE_CONTENT="$(slurp_regular "$ISSUE_MD")"
+assert_match "$ISSUE_CONTENT" '*\# mock_fn fails on legacy fixture*Hermetic Issue Report \(`DEFECT REPRODUCED`\)*mock-fn 1.0.0*example/mock-plugin*' "hv-issue-report emits structured GitHub issue Markdown"
+assert_match "$ISSUE_CONTENT" '*~/plugins/mock-fn.zsh*' "hv-issue-report redacts host HOME to ~ by default"
+[[ "$ISSUE_CONTENT" != *"$SUITE_REAL/fake_host"* ]] || { print -u2 -r -- "FAIL: hv-issue-report leaked unredacted host HOME"; exit 1; }
+assert_match "$ISSUE_CONTENT" '*\| Symbol \| `mock_fn` \|*1/1 PASS + SEAL*How to Replicate Hermetically*' "hv-issue-report records sourced symbol, controls, and replication snippet"
+
+# Extract standalone reproducer from hv-issue-report <details> and verify it runs outside repo with rc=1
+mkdir -p "$SUITE_REAL/isolated_repro"
+EXTRACTED_REPRO="$SUITE_REAL/isolated_repro/extracted_repro.zsh"
+() {
+  local line in_zsh=0
+  for line in "${(@f)ISSUE_CONTENT}"; do
+    if [[ "$line" == '```zsh' ]]; then
+      in_zsh=1
+      continue
+    elif (( in_zsh )) && [[ "$line" == '```' ]]; then
+      break
+    elif (( in_zsh )); then
+      print -r -- "$line"
+    fi
+  done > "$EXTRACTED_REPRO"
+}
+RC_EXT_REPRO=0
+(cd "$SUITE_REAL/isolated_repro" && env -i PATH="$PATH" "$REAL_ZSH" -f "$EXTRACTED_REPRO" "$MOCK_PLUGIN_BUGGY") >"$SUITE_REAL/ext_repro.out" 2>&1 || RC_EXT_REPRO=$?
+assert_eq "$RC_EXT_REPRO" "1" "extracted hv-issue-report standalone script reproduces defect (rc=1) outside repo"
+assert_match "$(slurp_regular "$SUITE_REAL/ext_repro.out")" '*\[CTRL-1\]*PASS*\[TEST-1\]*FAIL*\[SEAL\]*PASS*VERDICT: FAIL \(REPRODUCED\)*' "extracted standalone reproducer preserves full trace and seal"
+
+# 10c: --no-redact-home preserves full path; rc=0 refuses false report (exit 1); rc=2 refuses CONTROL_FAIL (exit 2); symlink rejected
+ISSUE_UNREDACTED="$(env -i PATH="$PATH" HOME="$SUITE_REAL/fake_host" "$REAL_ZSH" -f "$REPORT_BIN" --no-redact-home "$REPRO_SRC" -- "$MOCK_PLUGIN_BUGGY")"
+assert_match "$ISSUE_UNREDACTED" "*$MOCK_PLUGIN_BUGGY*" "hv-issue-report --no-redact-home preserves full host path"
+
+RC_FALSE_REPORT=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$REPORT_BIN" "$REPRO_SRC" -- "$MOCK_BASELINE_BIN" >/dev/null 2>&1 || RC_FALSE_REPORT=$?
+assert_eq "$RC_FALSE_REPORT" "1" "hv-issue-report refuses false bug report when reproducer exits 0"
+
+RC_CTRL_REPORT=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$REPORT_BIN" "$REPRO_SRC" -- "$CLIENT_MISSING" >/dev/null 2>&1 || RC_CTRL_REPORT=$?
+assert_eq "$RC_CTRL_REPORT" "2" "hv-issue-report rejects CONTROL_FAIL (rc=2)"
+
+EVIL_REPORT="$SUITE_REAL/evil_report.md"
+ln -s "$INNOCENT_FILE" "$EVIL_REPORT"
+RC_SYM_REPORT=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$REPORT_BIN" -o "$EVIL_REPORT" "$REPRO_SRC" -- "$MOCK_PLUGIN_BUGGY" >/dev/null 2>&1 || RC_SYM_REPORT=$?
+assert_eq "$RC_SYM_REPORT" "2" "hv-issue-report refuses to clobber symlink output path"
+assert_eq "$(slurp_regular "$INNOCENT_FILE")" "DO_NOT_CLOBBER" "symlink target untouched by hv-issue-report"
+
+# 10d: Comparative baseline-vs-subject issue reporting (`hv-diff --mode report` & `hv-issue-report -a -b`)
+DIFF_REPORT_MD="$SUITE_REAL/diff_issue_report.md"
+env -i PATH="$PATH" HOME="$SUITE_REAL/fake_host" "$REAL_ZSH" -f "$DIFF_BIN" \
+  --mode report \
+  -a "baseline=$MOCK_BASELINE_BIN" \
+  -b "mock-fn=$MOCK_PLUGIN_BUGGY" \
+  --title "mock_fn diverges from baseline on legacy fixture" \
+  --repo "example/mock-plugin" \
+  --repro-cmd "mock_fn legacy" \
+  --expected "Matches baseline success." \
+  --actual "Fails with zeroPaddedFilemode." \
+  --output "$DIFF_REPORT_MD" \
+  "$REPRO_SRC"
+
+DIFF_REPORT_CONTENT="$(slurp_regular "$DIFF_REPORT_MD")"
+assert_match "$DIFF_REPORT_CONTENT" '*NEW ISSUE REPRODUCED vs. BASELINE \(`BASELINE PASS -> SUBJECT REPRODUCED`\)*Baseline \(`A`\)*`PASS`*Subject \(`B`\)*`REPRODUCED`*~/plugins/mock-fn.zsh*' "hv-diff --mode report emits comparative GitHub issue report with HOME redaction"
+[[ "$DIFF_REPORT_CONTENT" != *"$SUITE_REAL/fake_host"* ]] || { print -u2 -r -- "FAIL: hv-diff --mode report leaked unredacted host HOME"; exit 1; }
+
+# Verify `hv-issue-report -a ... -b ...` delegates cleanly to `hv-diff --mode report`
+DELEG_REPORT="$(env -i PATH="$PATH" HOME="$SUITE_REAL/fake_host" "$REAL_ZSH" -f "$REPORT_BIN" -a "baseline=$MOCK_BASELINE_BIN" -b "mock-fn=$MOCK_PLUGIN_BUGGY" "$REPRO_SRC")"
+assert_match "$DELEG_REPORT" '*NEW ISSUE REPRODUCED vs. BASELINE \(`BASELINE PASS -> SUBJECT REPRODUCED`\)*' "hv-issue-report -a -b delegates to comparative report mode"
+
+# Reject non-(0->1) outcomes in report mode: 0->0, 1->0, 1->1 all exit 1; CONTROL_FAIL exits 2
+RC_REP_00=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$DIFF_BIN" --mode report -a "$MOCK_BASELINE_BIN" -b "$MOCK_BASELINE_BIN" "$REPRO_SRC" >/dev/null 2>&1 || RC_REP_00=$?
+assert_eq "$RC_REP_00" "1" "hv-diff --mode report exits 1 when subject does not reproduce (0->0)"
+
+RC_REP_10=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$DIFF_BIN" --mode report -a "$MOCK_PLUGIN_BUGGY" -b "$MOCK_BASELINE_BIN" "$REPRO_SRC" >/dev/null 2>&1 || RC_REP_10=$?
+assert_eq "$RC_REP_10" "1" "hv-diff --mode report exits 1 when baseline fails and subject passes (1->0)"
+
+RC_REP_11=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$DIFF_BIN" --mode report -a "$MOCK_PLUGIN_BUGGY" -b "$MOCK_PLUGIN_BUGGY" "$REPRO_SRC" >/dev/null 2>&1 || RC_REP_11=$?
+assert_eq "$RC_REP_11" "1" "hv-diff --mode report exits 1 when baseline fails (1->1)"
+
+RC_REP_CTRL=0
+env -i PATH="$PATH" "$REAL_ZSH" -f "$DIFF_BIN" --mode report -a "$CLIENT_MISSING" -b "$MOCK_PLUGIN_BUGGY" "$REPRO_SRC" >/dev/null 2>&1 || RC_REP_CTRL=$?
+assert_eq "$RC_REP_CTRL" "2" "hv-diff --mode report exits 2 on CONTROL_FAIL"
+
+record_pass "hermetic_new_issue_reporting_source_provenance_no_pty_seal_and_comparative_gates"
 
 print -r -- "ALL $PASS_COUNT TEST GROUPS PASSED"

@@ -2,14 +2,14 @@
 
 Pure `zsh -f` (`zsh/zpty`, `zsh/zselect`, `zsh/parameter`, `zsh/datetime`, `zsh/system`) library, CLI toolchain, Zsh plugin, and **Lean 4 formally verified** specification ([`lean/`](lean/), zero `sorry` or custom `axiom`s) for **hermetic, refutation-hardened interactive CLI/TUI validation** with zero Python, Expect, tmux, or external test-runner runtime dependencies.
 
-Built for reproducing, differentially comparing (`hv-diff`), and predicating issue closure (`hv-closure-comment`) of interactive terminal defects—including Go / Charmbracelet Bubble Tea, Lipgloss, `termenv`, and Kitty-protocol TUIs—inside a sealed `0700` workspace without touching the host's `$HOME`, dotfiles, Keychain, secret buses, or running processes.
+Built for **hermetically reporting new issues (`hv-issue-report`)**, differentially comparing baselines against subjects or candidate builds (`hv-diff`), and predicating issue closure (`hv-closure-comment`) across interactive CLI/TUI apps (including Go / Charmbracelet Bubble Tea, Lipgloss, `termenv`, and Kitty-protocol TUIs) as well as sourced Zsh plugins and shell functions—inside a sealed `0700` workspace without touching the host's `$HOME`, dotfiles, Keychain, secret buses, or running processes.
 
 ```mermaid
 flowchart LR
-    A["Modular Validator (*.src.zsh)"] --> B["hv-bundle (--check)"]
+    A["Modular Script (*.src.zsh)"] --> B["hv-bundle (--check)"]
     B --> C["Standalone zsh -f Script"]
-    C --> D["env -i Sealed 0700 zpty Session"]
-    D --> E["hv-closure-comment / hv-diff + .cast Forensics"]
+    C --> D["env -i Sealed 0700 Session / zpty"]
+    D --> E["hv-issue-report / hv-diff / hv-closure-comment + .cast"]
 ```
 
 ---
@@ -40,16 +40,17 @@ flowchart LR
 3. **Asciicast v2 (`.cast`) Recording & `CONTROL_FAIL` Forensics**:
    - **`HV_RECORD_CAST=<file.cast>`**: Pure-Zsh RFC 8259 JSON escaper writing standard asciicast v2 headers and microsecond-timestamped `"o"` (PTY output) / `"i"` (keystroke input) NDJSON events.
    - **Automatic Failure Forensics (`hv_fail_ctrl`)**: Dumps hex/ASCII-escaped tail of the last 512 PTY bytes (`hv_escape_bytes`), last 10 normalized screen lines, and tails of `$HV_SESSION_REAL/*.log` to `stderr`, exports logs + `pty.raw` to `HV_ARTIFACTS_DIR`, and supports `HV_KEEP_ON_FAIL=1` directory inspection while still reaping child process groups.
-4. **Standalone Bundler, Closure Reporter & Differential A/B Validator ([`bin/`](bin/))**:
-   - **[`bin/hv-bundle`](bin/hv-bundle)**: Compiles modular `.src.zsh` validators that `source` `lib/hermetic_pty.zsh` into 100% self-contained standalone `zsh -f` scripts with `zsh -f -n` verification and `--check` CI drift gating.
+4. **Standalone Bundler, New-Issue Reporter, Closure Reporter & Differential A/B Validator ([`bin/`](bin/))**:
+   - **[`bin/hv-bundle`](bin/hv-bundle)**: Compiles modular `.src.zsh` reproducers/validators that `source` `lib/hermetic_pty.zsh` into 100% self-contained standalone `zsh -f` scripts with `zsh -f -n` verification and `--check` CI drift gating.
+   - **[`bin/hv-issue-report`](bin/hv-issue-report)**: Executes a reproducer in clean-room `env -i PATH="$PATH" zsh -f`, enforces the strict new-issue gate (`rc == 1` in single-target mode, or `0 -> 1` via `-a`/`-b` comparative mode — rejecting both false `rc == 0` reports and `CONTROL_FAIL` `rc >= 2`), redacts host `$HOME` to `~` by default (`--redact-home` / `--no-redact-home`), and emits a ready-to-file GitHub New Issue Report embedding the standalone script inside `<details>`.
    - **[`bin/hv-closure-comment`](bin/hv-closure-comment)**: Auto-bundles any `.src.zsh` or standalone validator, executes it in `env -i PATH="$PATH" zsh -f`, rejects `CONTROL_FAIL` (`rc >= 2`), and emits a closure/reproduction GitHub Markdown comment embedding the standalone script inside `<details>`.
-   - **[`bin/hv-diff`](bin/hv-diff)**: Runs a bundled validator hermetically against Baseline Binary `A` and Candidate Binary `B`, rejecting `CONTROL_FAIL` (`rc >= 2`) and classifying transitions into `VERIFIED FIX`, `REGRESSION DETECTED`, `CONTINUITY VERIFIED`, or `UNRESOLVED`.
+   - **[`bin/hv-diff`](bin/hv-diff)**: Runs a bundled script hermetically against Target `A` and Target `B` (supporting both executables via `hv_provenance` and sourced Zsh plugins/functions via `hv_provenance_source`), rejecting `CONTROL_FAIL` (`rc >= 2`). In default `--mode verify`, classifies transitions into `VERIFIED FIX`, `REGRESSION DETECTED`, `CONTINUITY VERIFIED`, or `UNRESOLVED`; in `--mode report`, enforces baseline pass (`0`) vs. subject reproduction (`1`) and emits a comparative GitHub New Issue Report.
 
 ---
 
 ## Installation & Multi-Manager Setup
 
-[`zsh-hermetic-validate.plugin.zsh`](zsh-hermetic-validate.plugin.zsh) conforms to the [Zsh Plugin Standard](https://wiki.zshell.dev/community/zsh_plugin_standard) (`PMSPEC` `f`/`b` capability checks, `funcstack`/`funcfiletrace` `$0` resolution under `no_function_argzero`, and `zsh_hermetic_validate_plugin_unload`), exporting `HV_ROOT_DIR` and `HV_LIB_PATH`, prepending `bin/` to `$PATH` and `completions/` to `$fpath`, and registering tab completions (`_hv-bundle`, `_hv-closure-comment`, `_hv-diff`).
+[`zsh-hermetic-validate.plugin.zsh`](zsh-hermetic-validate.plugin.zsh) conforms to the [Zsh Plugin Standard](https://wiki.zshell.dev/community/zsh_plugin_standard) (`PMSPEC` `f`/`b` capability checks, `funcstack`/`funcfiletrace` `$0` resolution under `no_function_argzero`, and `zsh_hermetic_validate_plugin_unload`), exporting `HV_ROOT_DIR` and `HV_LIB_PATH`, prepending `bin/` to `$PATH` and `completions/` to `$fpath`, and registering tab completions (`_hv-bundle`, `_hv-closure-comment`, `_hv-diff`, `_hv-issue-report`).
 
 ### Zsh Plugin Managers
 
@@ -90,6 +91,15 @@ flowchart LR
 
 ### System & Declarative Package Managers
 
+- **Standard `Makefile` Install (`PREFIX` / `DESTDIR`)**:
+  ```sh
+  # Install CLI tools (0755), lib/hermetic_pty.zsh (0644), and completions (0644) into ~/.local (default PREFIX)
+  make install
+
+  # Staged package-manager install & clean uninstall
+  make install DESTDIR=/tmp/stage PREFIX=/usr/local
+  make uninstall DESTDIR=/tmp/stage PREFIX=/usr/local
+  ```
 - **Local Symlink Installer (`./install.sh` / `./uninstall.sh`)**:
   ```sh
   git clone https://github.com/dstadulis/zsh-hermetic-validate.git
@@ -166,7 +176,35 @@ make validate-1579
 ./bin/hv-bundle --check validations/antigravity-cli-1579/validate_issue_1579.src.zsh
 ```
 
-### 2. `hv-closure-comment` — Self-Contained GitHub Closure / Reproduction Comment
+### 2. `hv-issue-report` — Hermetic New-Issue Reporter (Single-Target & Comparative)
+
+```sh
+# Single-target new issue report (strictly requires rc=1 REPRODUCED under valid controls & [SEAL]):
+./bin/hv-issue-report \
+  --title "CLI fails on legacy fixture" \
+  --repo "owner/repo" \
+  --repro-cmd 'mytool clone https://example.com/legacy' \
+  --expected "Cloning legacy fixture succeeds." \
+  --actual "Fails with exit code 1." \
+  --output /tmp/new_issue_report.md \
+  repro_defect.src.zsh -- /path/to/mytool
+
+# Comparative new issue report (baseline passes rc=0 vs. subject reproduces defect rc=1):
+./bin/hv-issue-report \
+  -a baseline=/usr/bin/git \
+  -b subject=/path/to/plugin.zsh \
+  --title "plugin diverges from stock git on legacy tree modes" \
+  --repo "owner/plugin" \
+  --output /tmp/diff_issue_report.md \
+  repro_defect.src.zsh
+```
+
+| Mode | Epistemic Gate | Behavior on Gate Pass | Behavior on Gate Fail |
+| :--- | :--- | :--- | :--- |
+| **Single-target** | `rc == 1` (`REPRODUCED`) | Emits GitHub New Issue Report & exits `0` | Refuses false `rc=0` report (`exit 1`) or `CONTROL_FAIL` (`exit 2`) |
+| **Comparative (`-a` / `-b`)** | `rc_a == 0 && rc_b == 1` | Emits Comparative New Issue Report & exits `0` | Refuses non-divergent runs (`exit 1`) or `CONTROL_FAIL` (`exit 2`) |
+
+### 3. `hv-closure-comment` — Self-Contained GitHub Closure / Reproduction Comment
 
 ```sh
 # Supports -i/--issue, -s/--summary, -o/--output, --record-cast, --artifacts-dir, -h/--help
@@ -178,10 +216,10 @@ make validate-1579
   validations/antigravity-cli-1579/validate_issue_1579.src.zsh
 ```
 
-### 3. `hv-diff` — Differential A/B Binary Validator
+### 4. `hv-diff` — Differential A/B Validator & Comparative Issue Reporter
 
 ```sh
-# Supports -a/--bin-a, -b/--bin-b, -i/--issue, -s/--summary, -o/--output, --record-cast-dir, -h/--help
+# Verification mode (default: --mode verify) — track fixes & regressions across versions:
 ./bin/hv-diff \
   --issue "#1579" \
   -a agy-1.5.13="$HOME/.local/bin/agy-1.5.13" \
@@ -189,15 +227,23 @@ make validate-1579
   --record-cast-dir /tmp/agy-1579-casts \
   --output /tmp/agy_1579_diff.md \
   validations/antigravity-cli-1579/validate_issue_1579.src.zsh
+
+# Comparative issue-report mode (--mode report / --issue-report) — contrast passing baseline vs. failing subject:
+./bin/hv-diff --mode report \
+  -a git=/usr/bin/git \
+  -b plugin=/path/to/plugin.zsh \
+  --title "Plugin fails where stock git succeeds" \
+  --repo "owner/plugin" \
+  repro_defect.src.zsh
 ```
 
-| Baseline `A` (`rc_a`) | Candidate `B` (`rc_b`) | `hv-diff` Classification | `hv-diff` Exit Code |
-| :---: | :---: | :--- | :---: |
-| `1` (`REPRODUCED`) | `0` (`REMEDIATED`) | **`VERIFIED FIX (REPRODUCED -> REMEDIATED)`** | `0` |
-| `0` (`REMEDIATED`) | `1` (`REPRODUCED`) | **`REGRESSION DETECTED (REMEDIATED -> REPRODUCED)`** | `1` |
-| `0` (`REMEDIATED`) | `0` (`REMEDIATED`) | **`CONTINUITY VERIFIED (REMEDIATED -> REMEDIATED)`** | `0` |
-| `1` (`REPRODUCED`) | `1` (`REPRODUCED`) | **`UNRESOLVED (REPRODUCED -> REPRODUCED)`** | `1` |
-| `>= 2` or `rc_b >= 2` | `any` | **Rejected (`CONTROL_FAIL` guardrail)** | `2` |
+| Baseline `A` (`rc_a`) | Candidate `B` (`rc_b`) | `hv-diff --mode verify` (Exit) | `hv-diff --mode report` (Exit) |
+| :---: | :---: | :--- | :--- |
+| `1` (`REPRODUCED`) | `0` (`REMEDIATED`) | **`VERIFIED FIX (REPRODUCED -> REMEDIATED)`** (`0`) | Rejected — baseline failed & subject passed (`1`) |
+| `0` (`REMEDIATED`) | `1` (`REPRODUCED`) | **`REGRESSION DETECTED (REMEDIATED -> REPRODUCED)`** (`1`) | **`NEW ISSUE REPRODUCED vs. BASELINE`** (`0`) |
+| `0` (`REMEDIATED`) | `0` (`REMEDIATED`) | **`CONTINUITY VERIFIED (REMEDIATED -> REMEDIATED)`** (`0`) | Rejected — subject did not reproduce defect (`1`) |
+| `1` (`REPRODUCED`) | `1` (`REPRODUCED`) | **`UNRESOLVED (REPRODUCED -> REPRODUCED)`** (`1`) | Rejected — baseline failed (`1`) |
+| `>= 2` or `rc_b >= 2` | `any` | **Rejected (`CONTROL_FAIL` guardrail)** (`2`) | **Rejected (`CONTROL_FAIL` guardrail)** (`2`) |
 
 ### Diagnostic & Control Environment Variables
 
@@ -219,7 +265,7 @@ make validate-1579
 
 | Lean 4 Module | Key Kernel-Checked Theorems | Mapped Shell Implementation & Verified Invariant |
 | :--- | :--- | :--- |
-| [`lean/HermeticValidate/Verdict.lean`](lean/HermeticValidate/Verdict.lean) | `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `inactive_modal_forces_controlFail`, `neg_ctrl_exec_forces_controlFail`, `broken_routing_forces_controlFail`, `seal_leak_forces_controlFail`, `closureGate_rejects_controlFail`, `verifiedFix_sound`, `regression_sound`, `diff_invalidControl_iff` | `hv_verdict_remediated`, `hv_verdict_reproduced`, `hv_fail_ctrl`, [`bin/hv-closure-comment`](bin/hv-closure-comment), [`bin/hv-diff`](bin/hv-diff): Tri-state (`0`/`1`/`2`) injectivity; anti-vacuity (`REMEDIATED` impossible if any control or `[SEAL]` fails); `REPRODUCED` never conflated with broken boot/seal; `rc >= 2` rejected by closure & diff gates |
+| [`lean/HermeticValidate/Verdict.lean`](lean/HermeticValidate/Verdict.lean) | `evaluate_total_and_disjoint`, `exitCode_injective`, `remediated_sound`, `reproduced_sound`, `inactive_modal_forces_controlFail`, `neg_ctrl_exec_forces_controlFail`, `broken_routing_forces_controlFail`, `seal_leak_forces_controlFail`, `closureGate_rejects_controlFail`, `issueReportGate_iff_reproduced`, `issueReportGate_implies_valid_controls_and_defect`, `diffIssueReportGate_iff_regression`, `diffIssueReportGate_implies_baseline_passes_subject_fails`, `verifiedFix_sound`, `regression_sound`, `diff_invalidControl_iff` | `hv_verdict_remediated`, `hv_verdict_reproduced`, `hv_fail_ctrl`, [`bin/hv-issue-report`](bin/hv-issue-report), [`bin/hv-closure-comment`](bin/hv-closure-comment), [`bin/hv-diff`](bin/hv-diff): Tri-state (`0`/`1`/`2`) injectivity; anti-vacuity; `hv-issue-report` emits iff `REPRODUCED` (`rc=1`) under valid controls + `[SEAL]`; `hv-diff --mode report` emits iff baseline passed (`0`) and subject reproduced (`1`); `rc >= 2` rejected across all gates |
 | [`lean/HermeticValidate/QueryScanner.lean`](lean/HermeticValidate/QueryScanner.lean) | `feedChunk_append`, `feedChunks_flatten`, `feedSingleBytes_eq_feedChunk`, `replyStream_partition_invariant`, `utf8_high_bytes_preserve_idle`, `all_wire_forms_recognized`, `composite_torture_single_byte_exact` | `_hv_scan_queries` & `hv_pty_pump_until` ([`lib/hermetic_pty.zsh`](lib/hermetic_pty.zsh)): Byte-granular Mealy DFA over all 7 query kinds (11 wire encodings: DSR `\e[6n`/`\e[5n`, DA1, DA2, Kitty `\e[?u`, OSC-10/11 `BEL`/`ST`) with `ESC` re-sync; chunk-split homomorphism across arbitrary `zpty -r` fragmentation (down to 1 byte) and UTF-8 (`0x80..0xff`) non-interference |
 | [`lean/HermeticValidate/AnsiNormalizer.lean`](lean/HermeticValidate/AnsiNormalizer.lean) | `parseCufCount_bounds`, `normalize_ground_esc_free`, `normalize_plain_preserved`, `normalize_plain_idempotent`, `normalize_append`, `cuf_and_lipgloss_strip_verified` | `_hv_strip_ansi_var` & `hv_strip_ansi` ([`lib/hermetic_pty.zsh`](lib/hermetic_pty.zsh)): CUF `\e[<N>C` space expansion strictly bounded in `1..256` (DoS cap); complete elimination of `0x1b` (`ESC`) and `0x0d` (`CR`); byte-for-byte plain-text identity; universal idempotence `normalizeBytes (normalizeBytes xs) = normalizeBytes xs` |
 | [`lean/HermeticValidate/TreeSeal.lean`](lean/HermeticValidate/TreeSeal.lean) | `shallow_snapshot_unsound`, `stat_only_subsecond_unsound`, `deepTreeSnapshotAt_append_inj`, `deep_snapshot_sound` | `hv_stat_snapshot` & `hv_assert_seal` ([`lib/hermetic_pty.zsh`](lib/hermetic_pty.zsh)): Constructive counterexamples proving shallow directory `stat` misses nested `.config/tui-client/settings.json` in-place writes and metadata-only walks miss same-size sub-second overwrites; prefix-free Polish deserialization proof that `deepTreeSnapshot t1 = deepTreeSnapshot t2 <-> t1 = t2` |
@@ -261,11 +307,13 @@ zsh-hermetic-validate/
 ├── bin/
 │   ├── hv-bundle                     # Inlines lib/hermetic_pty.zsh into standalone validators (--check)
 │   ├── hv-closure-comment            # Bundles, runs in env -i zsh -f & emits GFM closure comments
-│   └── hv-diff                       # Differential A/B binary validator & transition classifier
+│   ├── hv-diff                       # Differential A/B validator (--mode verify) & issue reporter (--mode report)
+│   └── hv-issue-report               # Hermetic new-issue reporter (single-target rc=1 & comparative 0->1 gates)
 ├── completions/
 │   ├── _hv-bundle                    # KSH_ARRAYS-safe Zsh tab completion for hv-bundle
 │   ├── _hv-closure-comment           # KSH_ARRAYS-safe Zsh tab completion for hv-closure-comment
-│   └── _hv-diff                      # KSH_ARRAYS-safe Zsh tab completion for hv-diff
+│   ├── _hv-diff                      # KSH_ARRAYS-safe Zsh tab completion for hv-diff
+│   └── _hv-issue-report              # KSH_ARRAYS-safe Zsh tab completion for hv-issue-report
 ├── docs/
 │   └── METHODOLOGY.md                # Technical reference: sealing, PTY query DFA, forensics & proofs
 ├── install.sh                        # Idempotent symlink installer (--prefix, --omz, --no-omz, --dry-run)

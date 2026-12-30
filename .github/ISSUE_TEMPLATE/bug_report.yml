@@ -28,6 +28,7 @@ body:
         - bin/hv-bundle
         - bin/hv-closure-comment
         - bin/hv-diff
+        - bin/hv-issue-report
         - zsh-hermetic-validate.plugin.zsh / completions/_hv-*
         - install.sh / uninstall.sh
         - lean/ (Lean 4 formal verification suite)

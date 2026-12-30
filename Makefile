@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: MIT
 
 ZSH ?= zsh
-ifeq ($(shell test -d "$(ZSH)" && printf dir),dir)
+ifeq ($(shell "$(ZSH)" -f -c true >/dev/null 2>&1 && printf ok),)
 override ZSH := zsh
 endif
+
+PREFIX ?= $(HOME)/.local
+DESTDIR ?=
+BINDIR := $(PREFIX)/bin
+LIBDIR := $(PREFIX)/lib
+COMPDIR := $(PREFIX)/share/zsh/site-functions
+
+INSTALL_BINS := \
+	hv-bundle \
+	hv-closure-comment \
+	hv-diff \
+	hv-issue-report
+
+INSTALL_COMPS := \
+	_hv-bundle \
+	_hv-closure-comment \
+	_hv-diff \
+	_hv-issue-report
 
 CORE_ZSH_FILES := \
 	lib/hermetic_pty.zsh \
@@ -13,9 +31,11 @@ CORE_ZSH_FILES := \
 	bin/hv-bundle \
 	bin/hv-closure-comment \
 	bin/hv-diff \
+	bin/hv-issue-report \
 	completions/_hv-bundle \
 	completions/_hv-closure-comment \
 	completions/_hv-diff \
+	completions/_hv-issue-report \
 	tests/run_tests.zsh
 
 ZCOMPILE_FILES := \
@@ -24,9 +44,11 @@ ZCOMPILE_FILES := \
 	bin/hv-bundle \
 	bin/hv-closure-comment \
 	bin/hv-diff \
+	bin/hv-issue-report \
 	completions/_hv-bundle \
 	completions/_hv-closure-comment \
-	completions/_hv-diff
+	completions/_hv-diff \
+	completions/_hv-issue-report
 
 CORE_EXEC_FILES := \
 	install.sh \
@@ -34,6 +56,7 @@ CORE_EXEC_FILES := \
 	bin/hv-bundle \
 	bin/hv-closure-comment \
 	bin/hv-diff \
+	bin/hv-issue-report \
 	tests/run_tests.zsh
 
 ISSUE_1579_SRC := validations/antigravity-cli-1579/validate_issue_1579.src.zsh
@@ -104,7 +127,25 @@ diff-1579:
 		"$(ISSUE_1579_SRC)"
 
 install:
-	./install.sh
+	@mkdir -p -- "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(COMPDIR)"
+	@for f in $(INSTALL_BINS); do \
+		install -m 0755 "bin/$$f" "$(DESTDIR)$(BINDIR)/$$f" || exit 1; \
+	done
+	@install -m 0644 lib/hermetic_pty.zsh "$(DESTDIR)$(LIBDIR)/hermetic_pty.zsh"
+	@for f in $(INSTALL_COMPS); do \
+		install -m 0644 "completions/$$f" "$(DESTDIR)$(COMPDIR)/$$f" || exit 1; \
+	done
 
 uninstall:
-	./uninstall.sh
+	@for f in $(INSTALL_BINS); do \
+		rm -f -- "$(DESTDIR)$(BINDIR)/$$f"; \
+	done
+	@rm -f -- "$(DESTDIR)$(LIBDIR)/hermetic_pty.zsh"
+	@for f in $(INSTALL_COMPS); do \
+		rm -f -- "$(DESTDIR)$(COMPDIR)/$$f"; \
+	done
+	@rmdir -- "$(DESTDIR)$(BINDIR)" 2>/dev/null || true
+	@rmdir -- "$(DESTDIR)$(LIBDIR)" 2>/dev/null || true
+	@rmdir -- "$(DESTDIR)$(COMPDIR)" 2>/dev/null || true
+	@rmdir -- "$(DESTDIR)$(PREFIX)/share/zsh" 2>/dev/null || true
+	@rmdir -- "$(DESTDIR)$(PREFIX)/share" 2>/dev/null || true

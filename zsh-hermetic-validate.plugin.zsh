@@ -34,17 +34,20 @@
   autoload -Uz \
     _hv-bundle \
     _hv-closure-comment \
-    _hv-diff
+    _hv-diff \
+    _hv-issue-report
 
   # Register tab completions without forcing compinit if not yet initialized.
   if (( $+functions[compdef] )); then
     compdef _hv-bundle hv-bundle
     compdef _hv-closure-comment hv-closure-comment
     compdef _hv-diff hv-diff
+    compdef _hv-issue-report hv-issue-report
   elif (( $+parameters[_comps] )); then
     _comps[hv-bundle]=_hv-bundle
     _comps[hv-closure-comment]=_hv-closure-comment
     _comps[hv-diff]=_hv-diff
+    _comps[hv-issue-report]=_hv-issue-report
   fi
 }
 
@@ -60,7 +63,7 @@ zsh_hermetic_validate_plugin_unload() {
   fi
 
   local cmd fn body
-  for cmd in hv-bundle hv-closure-comment hv-diff; do
+  for cmd in hv-bundle hv-closure-comment hv-diff hv-issue-report; do
     fn="_${cmd}"
     if (( $+parameters[_comps] )) && [[ "${_comps[$cmd]:-}" == "$fn" ]]; then
       unset "_comps[$cmd]"
@@ -75,6 +78,9 @@ zsh_hermetic_validate_plugin_unload() {
 
   if (( $+functions[_hv_diff_bin_target] )) && [[ "${functions[_hv_diff_bin_target]}" == *"_alternative"* ]]; then
     unfunction -- _hv_diff_bin_target 2>/dev/null || true
+  fi
+  if (( $+functions[_hv_issue_report_target] )) && [[ "${functions[_hv_issue_report_target]}" == *"_alternative"* ]]; then
+    unfunction -- _hv_issue_report_target 2>/dev/null || true
   fi
 
   unset HV_ROOT_DIR HV_LIB_PATH

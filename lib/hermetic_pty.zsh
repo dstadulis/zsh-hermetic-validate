@@ -53,6 +53,7 @@ typeset -ga _HV_LAUNCH_ARGV=()
 typeset -g HV_CLIENT_CMD=""
 typeset -g HV_CLIENT_ENTRY=""
 typeset -g HV_CLIENT_BINARY=""
+typeset -g HV_CLIENT_SYMBOL=""
 typeset -g HV_ENTRY_SHA256=""
 typeset -g HV_BINARY_SHA256=""
 typeset -g HV_CLIENT_VERSION=""
@@ -484,11 +485,15 @@ hv_provenance() {
   setopt local_options extended_glob
   local PATH="${PATH:+$PATH:}$_HV_STD_PATH"
   local cmd="$1" ver_flag="${2---version}"
-  [[ -x "$cmd" ]] || hv_fail_ctrl "executable client not found: $cmd"
+  if [[ "$cmd" != */* ]] && whence -p "$cmd" >/dev/null 2>&1; then
+    cmd="$(whence -p "$cmd")"
+  fi
+  [[ -f "$cmd" && -x "$cmd" ]] || hv_fail_ctrl "executable client not found: $cmd"
 
   HV_CLIENT_CMD="$cmd"
   HV_CLIENT_ENTRY="${cmd:A}"
   HV_CLIENT_BINARY="$HV_CLIENT_ENTRY"
+  HV_CLIENT_SYMBOL=""
 
   local file_desc=""
   file_desc="$(file -b "$HV_CLIENT_ENTRY" 2>/dev/null || true)"
@@ -497,7 +502,7 @@ hv_provenance() {
     _wb="$(<"$HV_CLIENT_ENTRY")" 2>/dev/null || true
     if [[ "$_wb" == *'exec "'*'"'* ]]; then
       _eb="${${_wb#*exec \"}%%\"*}"
-      [[ -x "${_eb:-}" ]] && HV_CLIENT_BINARY="${_eb:A}"
+      [[ -f "${_eb:-}" && -x "${_eb:-}" ]] && HV_CLIENT_BINARY="${_eb:A}"
     fi
   fi
 
@@ -510,6 +515,7 @@ hv_provenance() {
   HV_BINARY_SHA256="$(hv_sha256 "$HV_CLIENT_BINARY")"
   if [[ -n "$ver_flag" ]]; then
     HV_CLIENT_VERSION="$("$HV_CLIENT_CMD" "$ver_flag" 2>&1)"
+    HV_CLIENT_VERSION="${HV_CLIENT_VERSION%%$'\n'*}"
   else
     HV_CLIENT_VERSION="n/a"
   fi
@@ -519,6 +525,52 @@ hv_provenance() {
   print -r -- "os_arch           : $HV_OS_ARCH"
   print -r -- "zsh_version       : $HV_ZSH_VERSION"
   print -r -- "client_entrypoint : $HV_CLIENT_CMD -> $HV_CLIENT_ENTRY"
+  print -r -- "entrypoint_sha256 : $HV_ENTRY_SHA256"
+  print -r -- "client_binary     : $HV_CLIENT_BINARY"
+  print -r -- "client_sha256     : $HV_BINARY_SHA256"
+  print -r -- "client_version    : $HV_CLIENT_VERSION"
+  print -r -- "session_dir       : $HV_SESSION_REAL"
+}
+
+# Record & print provenance block for a sourced Zsh script / plugin function
+# (non-executable `.zsh` library defining <symbol_name>), hashing the actual source
+# file and querying `<symbol_name> <version_flag>` in a clean `zsh -f` subshell.
+#
+# Usage: hv_provenance_source <script_file> <symbol_name> [version_flag]
+hv_provenance_source() {
+  emulate -L zsh
+  setopt local_options extended_glob
+  local PATH="${PATH:+$PATH:}$_HV_STD_PATH"
+  local src_file="${1:-}" symbol="${2:-}" ver_flag="${3---version}"
+  [[ -n "$src_file" && -f "$src_file" && -r "$src_file" ]] || hv_fail_ctrl "readable source target not found: $src_file"
+  [[ -n "$symbol" ]] || hv_fail_ctrl "hv_provenance_source requires a symbol/function name"
+
+  HV_CLIENT_CMD="$src_file"
+  HV_CLIENT_ENTRY="${src_file:A}"
+  HV_CLIENT_BINARY="$HV_CLIENT_ENTRY"
+  HV_CLIENT_SYMBOL="$symbol"
+
+  local REPLY=""
+  _hv_resolve_zsh
+  TZ=UTC strftime -s HV_TS_UTC '%Y-%m-%dT%H:%M:%SZ' "$EPOCHSECONDS"
+  HV_OS_ARCH="$(uname -srm)"
+  HV_ZSH_VERSION="$("$REPLY" --version)"
+  HV_ENTRY_SHA256="$(hv_sha256 "$HV_CLIENT_ENTRY")"
+  HV_BINARY_SHA256="$HV_ENTRY_SHA256"
+  if [[ -n "$ver_flag" ]]; then
+    HV_CLIENT_VERSION="$("$REPLY" -f -c 'source -- "$1" && "$2" "$3"' _ "$HV_CLIENT_ENTRY" "$symbol" "$ver_flag" 2>&1)" \
+      || hv_fail_ctrl "failed to query version via source '$HV_CLIENT_ENTRY' && $symbol $ver_flag"
+    HV_CLIENT_VERSION="${HV_CLIENT_VERSION%%$'\n'*}"
+  else
+    HV_CLIENT_VERSION="n/a"
+  fi
+
+  print -r -- "=== PROVENANCE ==="
+  print -r -- "timestamp_utc     : $HV_TS_UTC"
+  print -r -- "os_arch           : $HV_OS_ARCH"
+  print -r -- "zsh_version       : $HV_ZSH_VERSION"
+  print -r -- "client_entrypoint : $HV_CLIENT_CMD -> $HV_CLIENT_ENTRY"
+  print -r -- "client_symbol     : $HV_CLIENT_SYMBOL"
   print -r -- "entrypoint_sha256 : $HV_ENTRY_SHA256"
   print -r -- "client_binary     : $HV_CLIENT_BINARY"
   print -r -- "client_sha256     : $HV_BINARY_SHA256"
@@ -875,10 +927,20 @@ hv_log_test() {
 }
 
 # Tear down session and verify zero leaked temp dirs, zero surviving PTY/child
-# processes, and untouched host watch paths.
+# processes (unless `--no-pty` is specified for non-PTY CLI validators), and
+# untouched host watch paths.
+#
+# Usage: hv_assert_seal [--no-pty]
 hv_assert_seal() {
   emulate -L zsh
   setopt local_options extended_glob
+  integer require_pty=1
+  if [[ "${1:-}" == "--no-pty" ]]; then
+    require_pty=0
+    shift
+  elif (( $# > 0 )); then
+    hv_fail_ctrl "hv_assert_seal: unknown argument: $1"
+  fi
   local saved_pid="${HV_CLIENT_PID:-}"
   if [[ -z "$saved_pid" && -n "${HV_SESSION_REAL:-}" && -f "$HV_SESSION_REAL/client.pid" && ! -L "$HV_SESSION_REAL/client.pid" && -s "$HV_SESSION_REAL/client.pid" ]]; then
     saved_pid="$(<"$HV_SESSION_REAL/client.pid")"
@@ -888,8 +950,12 @@ hv_assert_seal() {
   hv_cleanup_session
   _hv_sealing=0
   [[ ! -e "$HV_SESSION_DIR" && ! -e "$HV_SESSION_REAL" ]] || hv_fail_ctrl "session directory leaked: $HV_SESSION_REAL"
-  [[ -n "$saved_pid" ]] || hv_fail_ctrl "client PID never observed"
-  ! kill -0 "$saved_pid" 2>/dev/null && ! kill -0 -- "-$saved_pid" 2>/dev/null || hv_fail_ctrl "client process survived: $saved_pid"
+  if (( require_pty )); then
+    [[ -n "$saved_pid" ]] || hv_fail_ctrl "client PID never observed"
+  fi
+  if [[ -n "$saved_pid" ]]; then
+    ! kill -0 "$saved_pid" 2>/dev/null && ! kill -0 -- "-$saved_pid" 2>/dev/null || hv_fail_ctrl "client process survived: $saved_pid"
+  fi
   if (( ${#HV_HOST_WATCH_PATHS[@]} > 0 )); then
     local snap_after
     snap_after="$(hv_stat_snapshot)"

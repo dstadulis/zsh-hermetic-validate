@@ -13,7 +13,7 @@ _hv_diff_bin_target() {
   compset -P '*='
   _alternative \
     'commands:client executable command:_command_names -e' \
-    'files:client executable path:_files'
+    'files:client executable or source script:_files'
 }
 
 _hv-diff() {
@@ -26,12 +26,21 @@ _hv-diff() {
 
   _arguments -s -S \
     '(- *)'{-h,--help}'[display usage information]' \
-    '(-a --bin-a)'{-a+,--bin-a=}'[baseline/target A binary (label=path)]:binary A (label=path): _hv_diff_bin_target' \
-    '(-b --bin-b)'{-b+,--bin-b=}'[candidate/target B binary (label=path)]:binary B (label=path): _hv_diff_bin_target' \
+    '(-a --bin-a --baseline)'{-a+,--bin-a=,--baseline=}'[baseline/target A (label=path)]:target A (label=path): _hv_diff_bin_target' \
+    '(-b --bin-b --subject)'{-b+,--bin-b=,--subject=}'[candidate/subject B (label=path)]:target B (label=path): _hv_diff_bin_target' \
+    '(-m --mode --report --issue-report)'{-m+,--mode=}'[operating mode]:mode:(verify report)' \
+    '(-m --mode --report --issue-report)'{--report,--issue-report}'[emit comparative new-issue report (shorthand for --mode report)]' \
     '(-i --issue)'{-i+,--issue=}'[issue reference (e.g. #1579 or org/repo#1579)]:issue reference:' \
+    '(-r --repo)'{-r+,--repo=}'[target repository (e.g. org/repo)]:repository:' \
+    '(-t --title)'{-t+,--title=}'[optional Markdown H1 title (report mode)]:title text:' \
     '(-s --summary)'{-s+,--summary=}'[concise behavioral summary paragraph]:summary text:' \
+    '--expected=[expected behavior paragraph (report mode)]:expected behavior:' \
+    '--actual=[actual defective behavior paragraph (report mode)]:actual behavior:' \
+    '--repro-cmd=[original user-facing failing command (report mode)]:command text:' \
     '(-o --output)'{-o+,--output=}'[write differential Markdown report to file]:output file:_files' \
     '--record-cast-dir=[directory to record A/B asciicast v2 traces]:cast output directory:_files -/' \
+    '(--no-redact-home)--redact-home[redact host $HOME prefix to ~ in emitted Markdown]' \
+    '(--redact-home)--no-redact-home[disable host $HOME redaction in emitted Markdown]' \
     "1:validation script:_files -g '*.zsh(-.)'" \
     '*::extra validation argument:_files'
 }
